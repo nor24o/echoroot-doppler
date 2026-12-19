@@ -1,0 +1,244 @@
+name: CI, Cloud SD Card Builder & OTA Release
+
+on:
+  push:
+    branches: [ master, main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      build_sdcard:
+        description: 'Build full flashable sdcard.img.xz (4-bit & 1-bit SD mode) in the cloud'
+        required: true
+        type: boolean
+        default: true
+      build_extras:
+        description: 'Also try building AirPlay (shairport-sync) into the image'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  unit-and-fuzz-tests:
+    name: Host Unit Tests & API Fuzzer (ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc libcurl4-openssl-dev libdbus-1-dev libpulse-dev libopus-dev
+
+      - name: Build & run unit/integration tests (OTA, Alarms, Web UI, ESPHome Update)
+        working-directory: satellite/test
+        run: |
+          gcc -std=gnu11 -D_GNU_SOURCE -DOTA_ALLOW_NATIVE_ELF -g -O1 \
+            -Wall -Wextra -Wshadow -Wformat=2 -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I.. -o unit_test unit_test.c ../ota.c ../alarms.c ../web.c \
+            ../api.c ../pb.c ../sendspin/hash.c -lcurl -lpthread
+          ./unit_test
+
+      - name: Build & run ESPHome API fuzzer
+        working-directory: satellite/test
+        run: |
+          gcc -std=gnu11 -D_GNU_SOURCE -g -O1 \
+            -Wall -Wextra -Wshadow -Wformat=2 \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I.. -o fuzz fuzz.c ../api.c ../pb.c
+          ./fuzz 40000 1
+          ./fuzz 60000 2 deep
+
+      - name: Compile-check all satellite modules with strict warnings
+        working-directory: satellite
+        run: |
+          CFLAGS="-std=gnu11 -D_GNU_SOURCE -O2 -Wall -Wextra -Wshadow -Wformat=2 -Werror $(pkg-config --cflags dbus-1)"
+          for f in main.c api.c pb.c bus.c mic.c player.c volcurve.c ota.c alarms.c web.c \
+                   sendspin/sendspin.c sendspin/ws.c sendspin/noise.c sendspin/hash.c \
+                   sendspin/net.c sendspin/resample.c sendspin/compat.c sendspin/audio_pulse.c \
+                   third_party/monocypher.c; do
+            echo "Checking $f ..."
+            gcc $CFLAGS -c "$f" -o /tmp/check.o
+          done
+
+      - name: Validate shell scripts syntax
+        run: |
+          sh -n satellite/S60satellite
+          sh -n kit/one-step-install.sh
+          sh -n extras/S70airplay
+          sh -n extras/S75snapclient
+
+  arm-compile-check:
+    name: ARMv7 Soft-Float Cross-Compile Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ARMv7 soft-float toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi
+
+      - name: Cross-compile pure C modules for ARMv7 soft-float
+        working-directory: satellite
+        run: |
+          CFLAGS="-std=gnu11 -D_GNU_SOURCE -O2 -march=armv7-a -mfloat-abi=soft -Wall -Wextra -Wshadow -Wformat=2 -Werror"
+          for f in api.c pb.c mic.c volcurve.c alarms.c web.c \
+                   sendspin/ws.c sendspin/noise.c sendspin/hash.c sendspin/resample.c \
+                   sendspin/compat.c third_party/monocypher.c; do
+            echo "ARMv7 check: $f"
+            arm-linux-gnueabi-gcc $CFLAGS -c "$f" -o /tmp/arm_check.o
+          done
+
+  build-sdcard:
+    name: Cloud Build SD Card Images (4-bit & 1-bit)
+    if: github.event_name == 'workflow_dispatch' && inputs.build_sdcard == true
+    needs: [ unit-and-fuzz-tests, arm-compile-check ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - name: Free disk space on runner (~35 GB needed for Buildroot + images)
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo docker system prune -af || true
+          df -h
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Cache Buildroot & Amazon downloads (speeds up future rebuilds)
+        uses: actions/cache@v4
+        with:
+          path: |
+            rootfs/dl
+            rootfs/buildroot/dl
+            rootfs/br2echo/host
+            rootfs/br2echo/target
+            rootfs/br2echo/images
+          key: br2echo-v1-${{ hashFiles('rootfs/br2echo/.config', 'rootfs/Makefile') }}
+          restore-keys: |
+            br2echo-v1-
+
+      - name: Download 306 Amazon firmware packages (148 MB)
+        run: make -C rootfs -j8 download
+
+      - name: Build Ubuntu 18.04 Docker builder & run full echoroot build
+        run: |
+          docker/build.sh make -C rootfs/br2echo olddefconfig
+          docker/build.sh make
+
+      - name: Optionally build AirPlay (shairport-sync) extra
+        if: inputs.build_extras == true
+        run: |
+          docker/build.sh make -C extras airplay || echo "AirPlay extra failed (non-fatal)"
+          docker/build.sh make -C sdcard
+
+      - name: Build 1-bit SD bootloader & patched slow-SD kernel
+        run: |
+          git -C u-boot apply ../mmc/u-boot-sd-1bit.patch
+          docker/build.sh sh -c 'make -C u-boot O=MISTO_SD1BIT misto_sd1bit_defconfig && make -C u-boot O=MISTO_SD1BIT -j"$(nproc)"'
+          python3 mmc/slow-sd-kernel.py rootfs/out/boot/uImage sdcard/images
+
+      - name: Package 4-bit and pre-patched 1-bit SD images + OTA binary
+        run: |
+          mkdir -p dist
+          cp sdcard/images/sdcard.img dist/sdcard-4bit.img
+          cp sdcard/images/sdcard.img dist/sdcard-1bit.img
+
+          # Patch dist/sdcard-1bit.img in-place (p1 u-boot.bin + p2 /boot/uImage)
+          LOOP=$(sudo losetup -fP --show dist/sdcard-1bit.img)
+          mkdir -p /tmp/p1 /tmp/p2
+          sudo mount "${LOOP}p1" /tmp/p1
+          sudo cp -f u-boot/MISTO_SD1BIT/u-boot.bin /tmp/p1/u-boot.bin
+          sudo umount /tmp/p1
+          sudo mount "${LOOP}p2" /tmp/p2
+          sudo cp -f /tmp/p2/boot/uImage /tmp/p2/boot/uImage-stock
+          sudo cp -f sdcard/images/uImage-1bit /tmp/p2/boot/uImage
+          sudo cp -f sdcard/images/uImage-1bit sdcard/images/uImage-nohs /tmp/p2/boot/
+          sudo sync
+          sudo umount /tmp/p2
+          sudo losetup -d "$LOOP"
+
+          xz -T0 -3 dist/sdcard-4bit.img
+          xz -T0 -3 dist/sdcard-1bit.img
+          cp satellite/echo-satellite dist/echo-satellite-armv7
+          cp u-boot/MISTO_SD1BIT/u-boot.bin dist/u-boot-1bit.bin
+          cp sdcard/images/uImage-1bit dist/uImage-1bit
+          sha256sum dist/* > dist/SHA256SUMS.txt
+          ls -lh dist/
+
+      - name: Upload downloadable SD card images (Actions Artifact, expires 14 days)
+        uses: actions/upload-artifact@v4
+        with:
+          name: echoroot-doppler-sdcard-images
+          path: dist/
+          retention-days: 14
+
+  ota-release:
+    name: Build ARM OTA Binary & Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ unit-and-fuzz-tests, arm-compile-check ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo docker system prune -af || true
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Cache Buildroot & Amazon downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            rootfs/dl
+            rootfs/buildroot/dl
+            rootfs/br2echo/host
+            rootfs/br2echo/target
+            rootfs/br2echo/images
+          key: br2echo-v1-${{ hashFiles('rootfs/br2echo/.config', 'rootfs/Makefile') }}
+          restore-keys: |
+            br2echo-v1-
+
+      - name: Build ARM echo-satellite binary
+        run: |
+          make -C rootfs -j8 download
+          docker/build.sh make -C rootfs/br2echo olddefconfig
+          docker/build.sh make -C rootfs merge
+          docker/build.sh make -C satellite
+
+      - name: Generate OTA manifest.json
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          BIN="satellite/echo-satellite"
+          SHA="$(sha256sum "$BIN" | awk '{print $1}')"
+          mkdir -p dist
+          cp "$BIN" "dist/echo-satellite-armv7"
+          cat > dist/manifest.json <<EOF
+          {
+            "version": "${VER}",
+            "url": "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/echo-satellite-armv7",
+            "sha256": "${SHA}",
+            "summary": "echoroot-doppler ${TAG} for Amazon Echo 1st Gen (SK705DI)",
+            "release_url": "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+          }
+          EOF
+          cat dist/manifest.json
+
+      - name: Publish OTA Release (open-source binary + manifest.json only)
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/echo-satellite-armv7
+            dist/manifest.json
