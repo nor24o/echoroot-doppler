@@ -1,0 +1,1230 @@
+/*
+ * web.c: Built-in HTTP server + responsive single-page Web UI for
+ * echo-satellite (Amazon Echo 1st Gen / echoroot-doppler).
+ *
+ * Runs on its own thread; all state mutations are sent to main.c through a
+ * non-blocking pipe so the main event loop remains single-threaded for D-Bus
+ * and ESPHome API operations.
+ */
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "sat.h"
+#include "web.h"
+#include "ota.h"
+#include "alarms.h"
+
+#define WEB_CMD_QUEUE 32
+#define WEB_REQ_MAX   8192
+
+static int srv_fd = -1;
+static int ev_pipe[2] = { -1, -1 };
+static pthread_t srv_thread;
+static int srv_started;
+static _Atomic int web_quit = 0;
+static _Atomic int active_audio_streams = 0;
+
+static pthread_mutex_t cmd_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct web_cmd cmd_q[WEB_CMD_QUEUE];
+static int cmd_head, cmd_count;
+
+static pthread_mutex_t snap_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct web_snapshot cur_snap;
+
+/* ---- pure encoding & validation helpers --------------------------------- */
+
+int web_json_escape(const char *src, char *dst, size_t cap)
+{
+    size_t n = 0;
+    if (!dst || cap == 0)
+        return 0;
+    if (!src) {
+        dst[0] = 0;
+        return 0;
+    }
+    while (*src && n + 7 < cap) {
+        unsigned char c = (unsigned char)*src++;
+        if (c == '"' || c == '\\') {
+            dst[n++] = '\\';
+            dst[n++] = (char)c;
+        } else if (c == '\n') {
+            dst[n++] = '\\'; dst[n++] = 'n';
+        } else if (c == '\r') {
+            dst[n++] = '\\'; dst[n++] = 'r';
+        } else if (c == '\t') {
+            dst[n++] = '\\'; dst[n++] = 't';
+        } else if (c < 0x20) {
+            n += (size_t)snprintf(dst + n, cap - n, "\\u%04x", c);
+        } else {
+            dst[n++] = (char)c;
+        }
+    }
+    dst[n] = 0;
+    return (int)n;
+}
+
+static int hexval(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+int web_url_decode(const char *src, char *dst, size_t cap)
+{
+    size_t n = 0;
+    if (!dst || cap == 0)
+        return -1;
+    if (!src) {
+        dst[0] = 0;
+        return 0;
+    }
+    while (*src && n + 1 < cap) {
+        if (*src == '+') {
+            dst[n++] = ' ';
+            src++;
+        } else if (*src == '%' && src[1] && src[2]) {
+            int hi = hexval(src[1]), lo = hexval(src[2]);
+            if (hi >= 0 && lo >= 0) {
+                dst[n++] = (char)((hi << 4) | lo);
+                src += 3;
+            } else {
+                dst[n++] = *src++;
+            }
+        } else {
+            dst[n++] = *src++;
+        }
+    }
+    dst[n] = 0;
+    return (int)n;
+}
+
+int web_form_get(const char *body, const char *key, char *dst, size_t cap)
+{
+    size_t klen = strlen(key);
+    const char *p = body;
+    if (!body || !key || !dst || cap == 0)
+        return -1;
+    dst[0] = 0;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        size_t seg = amp ? (size_t)(amp - p) : strlen(p);
+        const char *eq = memchr(p, '=', seg);
+        if (eq && (size_t)(eq - p) == klen && memcmp(p, key, klen) == 0) {
+            char raw[512];
+            size_t vlen = seg - klen - 1;
+            if (vlen >= sizeof(raw))
+                vlen = sizeof(raw) - 1;
+            memcpy(raw, eq + 1, vlen);
+            raw[vlen] = 0;
+            web_url_decode(raw, dst, cap);
+            return 0;
+        }
+        if (!amp)
+            break;
+        p = amp + 1;
+    }
+    return -1;
+}
+
+int web_valid_host_token(const char *s)
+{
+    if (!s || !*s || strlen(s) > 120)
+        return 0;
+    for (const char *p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '.' || c == '-' || c == '_' || c == ':' || c == ',' || c == ' '))
+            return 0;
+    }
+    return 1;
+}
+
+int web_valid_pattern_name(const char *s)
+{
+    if (!s || strlen(s) > 47)
+        return 0;
+    for (const char *p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '_' || c == '-' || c == '.'))
+            return 0;
+    }
+    return 1;
+}
+
+/* ---- command queue to main thread --------------------------------------- */
+
+static void post_cmd(const struct web_cmd *c)
+{
+    pthread_mutex_lock(&cmd_lock);
+    if (cmd_count < WEB_CMD_QUEUE) {
+        cmd_q[(cmd_head + cmd_count++) % WEB_CMD_QUEUE] = *c;
+    }
+    pthread_mutex_unlock(&cmd_lock);
+    if (ev_pipe[1] >= 0) {
+        if (write(ev_pipe[1], "w", 1) < 0 && errno != EAGAIN) {
+        }
+    }
+}
+
+int web_next_cmd(struct web_cmd *out)
+{
+    char drain[32];
+    if (ev_pipe[0] >= 0) {
+        while (read(ev_pipe[0], drain, sizeof(drain)) > 0) {
+        }
+    }
+    pthread_mutex_lock(&cmd_lock);
+    if (cmd_count == 0) {
+        pthread_mutex_unlock(&cmd_lock);
+        return 0;
+    }
+    *out = cmd_q[cmd_head];
+    cmd_head = (cmd_head + 1) % WEB_CMD_QUEUE;
+    cmd_count--;
+    pthread_mutex_unlock(&cmd_lock);
+    return 1;
+}
+
+void web_update_snapshot(const struct web_snapshot *snap)
+{
+    pthread_mutex_lock(&snap_lock);
+    cur_snap = *snap;
+    pthread_mutex_unlock(&snap_lock);
+}
+
+int web_active_listeners(void)
+{
+    return atomic_load(&active_audio_streams);
+}
+
+/* ---- safe subprocess execution (no sh -c with user input) --------------- */
+
+static int run_exec(const char *const argv[])
+{
+    pid_t pid = fork();
+    if (pid < 0)
+        return -1;
+    if (pid == 0) {
+        int fd = open("/dev/null", O_RDWR);
+        if (fd >= 0) {
+            dup2(fd, 0);
+            dup2(fd, 1);
+            dup2(fd, 2);
+            if (fd > 2)
+                close(fd);
+        }
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0)
+        return -1;
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+
+/* ---- HTTP I/O helpers --------------------------------------------------- */
+
+static int send_all(int fd, const void *buf, size_t len)
+{
+    const uint8_t *p = buf;
+    while (len > 0) {
+        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (n == 0)
+            return -1;
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static void send_resp(int fd, int code, const char *status, const char *ctype,
+                      const void *body, size_t len)
+{
+    char hdr[512];
+    int n = snprintf(hdr, sizeof(hdr),
+                     "HTTP/1.1 %d %s\r\n"
+                     "Content-Type: %s\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Cache-Control: no-store\r\n"
+                     "Connection: close\r\n\r\n",
+                     code, status, ctype, len);
+    if (send_all(fd, hdr, (size_t)n) == 0 && len > 0)
+        send_all(fd, body, len);
+}
+
+static void send_json(int fd, int code, const char *json)
+{
+    send_resp(fd, code, code == 200 ? "OK" : (code == 403 ? "Forbidden" : "Error"),
+              "application/json; charset=utf-8", json, strlen(json));
+}
+
+/* ---- Wi-Fi configuration helpers ---------------------------------------- */
+
+static int write_wifi_config(const char *ssid, const char *psk)
+{
+    size_t slen = strlen(ssid), plen = strlen(psk);
+    if (slen == 0 || slen > 32)
+        return -1;
+    for (size_t i = 0; i < slen; i++)
+        if ((unsigned char)ssid[i] < 0x20 || (unsigned char)ssid[i] == 0x7f)
+            return -1;
+    if (plen > 0 && (plen < 8 || plen > 63))
+        return -1;
+    for (size_t i = 0; i < plen; i++)
+        if ((unsigned char)psk[i] < 0x20 || (unsigned char)psk[i] == 0x7f)
+            return -1;
+
+    const char *path = cfg.wpa_conf[0] ? cfg.wpa_conf : "/etc/wpa_supplicant.conf";
+    char tmp[192];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f)
+        return -1;
+    fprintf(f, "ctrl_interface=/var/run/wpa_supplicant\nupdate_config=1\n\nnetwork={\n\tssid=\"");
+    for (size_t i = 0; i < slen; i++) {
+        if (ssid[i] == '"' || ssid[i] == '\\')
+            fputc('\\', f);
+        fputc(ssid[i], f);
+    }
+    fprintf(f, "\"\n");
+    if (plen > 0) {
+        fprintf(f, "\tpsk=\"");
+        for (size_t i = 0; i < plen; i++) {
+            if (psk[i] == '"' || psk[i] == '\\')
+                fputc('\\', f);
+            fputc(psk[i], f);
+        }
+        fprintf(f, "\"\n");
+    } else {
+        fprintf(f, "\tkey_mgmt=NONE\n");
+    }
+    fprintf(f, "}\n");
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+    chmod(tmp, 0600);
+    if (rename(tmp, path) < 0) {
+        unlink(tmp);
+        return -1;
+    }
+
+    /* Best-effort reload via wpa_cli if present */
+    const char *reconf[] = { "/usr/bin/wpa_cli", "-i", cfg.iface, "reconfigure", NULL };
+    const char *reconf2[] = { "/usr/sbin/wpa_cli", "-i", cfg.iface, "reconfigure", NULL };
+    if (access(reconf[0], X_OK) == 0)
+        run_exec(reconf);
+    else if (access(reconf2[0], X_OK) == 0)
+        run_exec(reconf2);
+    logi("web: updated Wi-Fi configuration in %s for SSID \"%s\"", path, ssid);
+    return 0;
+}
+
+static void handle_wifi_scan(int fd)
+{
+    char out[8192];
+    size_t pos = 0;
+    pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "{\"networks\":[");
+
+    /* Run iwlist <iface> scan without a shell */
+    int pfd[2];
+    int first = 1;
+    if (pipe(pfd) == 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(pfd[0]);
+            dup2(pfd[1], 1);
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, 2);
+                close(devnull);
+            }
+            close(pfd[1]);
+            const char *cmd = access("/sbin/iwlist", X_OK) == 0 ? "/sbin/iwlist" : "/usr/sbin/iwlist";
+            execl(cmd, "iwlist", cfg.iface, "scan", (char *)NULL);
+            _exit(127);
+        }
+        close(pfd[1]);
+        if (pid > 0) {
+            FILE *fp = fdopen(pfd[0], "r");
+            if (fp) {
+                char line[256];
+                while (fgets(line, sizeof(line), fp)) {
+                    char *q = strstr(line, "ESSID:\"");
+                    if (!q)
+                        continue;
+                    q += 7;
+                    char *end = strrchr(q, '"');
+                    if (!end || end == q)
+                        continue;
+                    *end = 0;
+                    char esc[128];
+                    web_json_escape(q, esc, sizeof(esc));
+                    if (pos + strlen(esc) + 16 < sizeof(out)) {
+                        pos += (size_t)snprintf(out + pos, sizeof(out) - pos,
+                                                "%s\"%s\"", first ? "" : ",", esc);
+                        first = 0;
+                    }
+                }
+                fclose(fp);
+            } else {
+                close(pfd[0]);
+            }
+            waitpid(pid, NULL, 0);
+        } else {
+            close(pfd[0]);
+        }
+    }
+    snprintf(out + pos, sizeof(out) - pos, "]}");
+    send_json(fd, 200, out);
+}
+
+/* ---- Room Audio Monitor WAV streamer (opt-in, hardware mute gated) ------ */
+
+struct audio_stream_arg {
+    int fd;
+};
+
+static void *audio_stream_thread(void *arg)
+{
+    struct audio_stream_arg *a = arg;
+    int fd = a->fd;
+    free(a);
+
+    struct web_cmd wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.type = WCMD_ROOM_LISTENER;
+    wc.ival = 1;
+    post_cmd(&wc);
+
+    if (mic_monitor_start() < 0) {
+        send_json(fd, 503, "{\"error\":\"microphone buffer unavailable\"}");
+        goto done;
+    }
+
+    /* Streaming WAV header: 16 kHz, 16-bit signed LE, mono */
+    static const char http_hdr[] =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: audio/wav\r\n"
+        "Cache-Control: no-store\r\n"
+        "Connection: close\r\n\r\n";
+    uint8_t wav_hdr[44] = {
+        'R','I','F','F', 0xff,0xff,0xff,0xff, 'W','A','V','E',
+        'f','m','t',' ', 16,0,0,0, 1,0, 1,0,
+        0x80,0x3e,0,0,   /* 16000 Hz */
+        0x00,0x7d,0,0,   /* 32000 bytes/sec */
+        2,0, 16,0,
+        'd','a','t','a', 0xff,0xff,0xff,0xff
+    };
+    if (send_all(fd, http_hdr, sizeof(http_hdr) - 1) < 0 ||
+        send_all(fd, wav_hdr, sizeof(wav_hdr)) < 0)
+        goto done;
+
+    int16_t pcm[512];
+    while (!atomic_load(&web_quit)) {
+        pthread_mutex_lock(&snap_lock);
+        int ok = cur_snap.room_stream_enabled && !cur_snap.mic_muted;
+        pthread_mutex_unlock(&snap_lock);
+        if (!ok)
+            break;
+
+        int n = mic_monitor_read(pcm, 512);
+        if (n > 0) {
+            if (send_all(fd, pcm, (size_t)n * 2) < 0)
+                break;
+        } else {
+            usleep(20000);
+        }
+    }
+
+done:
+    close(fd);
+    atomic_fetch_sub(&active_audio_streams, 1);
+    wc.type = WCMD_ROOM_LISTENER;
+    wc.ival = 0;
+    post_cmd(&wc);
+    return NULL;
+}
+
+/* ---- Extras (AirPlay & Snapcast) control -------------------------------- */
+
+static int service_control(const char *script, const char *action)
+{
+    if (access(script, X_OK) != 0)
+        return -1;
+    const char *argv[] = { script, action, NULL };
+    return run_exec(argv);
+}
+
+static int save_snapcast_host(const char *host)
+{
+    if (!web_valid_host_token(host))
+        return -1;
+    FILE *f = fopen("/etc/snapclient.conf.tmp", "w");
+    if (!f)
+        return -1;
+    fprintf(f, "# Managed by echo-satellite Web UI\nSNAPCAST_HOST=\"%s\"\n", host);
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+    chmod("/etc/snapclient.conf.tmp", 0644);
+    if (rename("/etc/snapclient.conf.tmp", "/etc/snapclient.conf") < 0) {
+        unlink("/etc/snapclient.conf.tmp");
+        return -1;
+    }
+    return 0;
+}
+
+/* ---- LED pattern directory listing -------------------------------------- */
+
+static void handle_led_patterns(int fd)
+{
+    char *buf = malloc(16384);
+    if (!buf) {
+        send_json(fd, 500, "{\"error\":\"oom\"}");
+        return;
+    }
+    size_t pos = 0;
+    pos += (size_t)snprintf(buf + pos, 16384 - pos, "{\"patterns\":[");
+    int first = 1;
+    const char *dir = cfg.led_dir[0] ? cfg.led_dir : "/usr/local/etc/ledd";
+    DIR *d = opendir(dir);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            const char *ext = strstr(de->d_name, ".animation");
+            if (!ext || ext[10] != 0)
+                continue;
+            char name[64];
+            size_t n = (size_t)(ext - de->d_name);
+            if (n == 0 || n >= sizeof(name))
+                continue;
+            memcpy(name, de->d_name, n);
+            name[n] = 0;
+            char esc[128];
+            web_json_escape(name, esc, sizeof(esc));
+            if (pos + strlen(esc) + 16 < 16384) {
+                pos += (size_t)snprintf(buf + pos, 16384 - pos, "%s\"%s\"", first ? "" : ",", esc);
+                first = 0;
+            }
+        }
+        closedir(d);
+    }
+    if (first) {
+        /* Fallback defaults when running outside an Echo image */
+        pos += (size_t)snprintf(buf + pos, 16384 - pos,
+                                "\"off\",\"active_start\",\"alexa_user-talking\","
+                                "\"alexa_thinking\",\"dialog-talk\",\"error\","
+                                "\"ready_timer\",\"mics-off_on\"");
+    }
+    snprintf(buf + pos, 16384 - pos, "]}");
+    send_json(fd, 200, buf);
+    free(buf);
+}
+
+/* ---- Status, Alarms, OTA, Logs JSON endpoints --------------------------- */
+
+static void handle_status(int fd)
+{
+    struct web_snapshot s;
+    struct ota_status o;
+    pthread_mutex_lock(&snap_lock);
+    s = cur_snap;
+    pthread_mutex_unlock(&snap_lock);
+    ota_get_status(&o);
+
+    char e_name[96], e_fname[256], e_allow[512], e_tok[340], e_led[128], e_shost[256];
+    char e_sum[1024], e_rurl[1024], e_oerr[400];
+    web_json_escape(s.name, e_name, sizeof(e_name));
+    web_json_escape(s.friendly_name, e_fname, sizeof(e_fname));
+    web_json_escape(s.allow, e_allow, sizeof(e_allow));
+    web_json_escape(s.sendspin_token, e_tok, sizeof(e_tok));
+    web_json_escape(s.led_current, e_led, sizeof(e_led));
+    web_json_escape(s.snapcast_host, e_shost, sizeof(e_shost));
+    web_json_escape(o.summary, e_sum, sizeof(e_sum));
+    web_json_escape(o.release_url, e_rurl, sizeof(e_rurl));
+    web_json_escape(o.last_error, e_oerr, sizeof(e_oerr));
+
+    char *buf = malloc(8192);
+    if (!buf) {
+        send_json(fd, 500, "{\"error\":\"oom\"}");
+        return;
+    }
+    snprintf(buf, 8192,
+             "{"
+             "\"name\":\"%s\",\"friendly_name\":\"%s\",\"mac\":\"%s\","
+             "\"version\":\"%s\",\"state\":\"%s\",\"wake_word\":\"%s\","
+             "\"led_current\":\"%s\",\"allow\":\"%s\",\"sendspin_token\":\"%s\","
+             "\"volume\":%d,\"speaker_muted\":%s,\"mic_muted\":%s,"
+             "\"ringing\":%s,\"ha_connected\":%s,\"bt_discoverable\":%s,"
+             "\"sendspin_enabled\":%s,\"sendspin_unpaired\":%s,\"sendspin_linked\":%s,"
+             "\"mic_gain_db\":%d,\"even_volume\":%s,"
+             "\"room_stream_enabled\":%s,\"room_listeners\":%d,"
+             "\"airplay_running\":%s,\"snapcast_running\":%s,\"snapcast_host\":\"%s\","
+             "\"ota\":{\"checked\":%s,\"checking\":%s,\"in_progress\":%s,"
+             "\"progress\":%.0f,\"update_available\":%s,\"trial_active\":%s,"
+             "\"current_version\":\"%s\",\"latest_version\":\"%s\","
+             "\"summary\":\"%s\",\"release_url\":\"%s\",\"last_error\":\"%s\"}"
+             "}",
+             e_name, e_fname, s.mac, s.version, s.state, s.wake_word,
+             e_led, e_allow, e_tok,
+             s.volume, s.speaker_muted ? "true" : "false", s.mic_muted ? "true" : "false",
+             s.ringing ? "true" : "false", s.ha_connected ? "true" : "false",
+             s.bt_discoverable ? "true" : "false",
+             s.sendspin_enabled ? "true" : "false", s.sendspin_unpaired ? "true" : "false",
+             s.sendspin_linked ? "true" : "false",
+             s.mic_gain_db, s.even_volume ? "true" : "false",
+             s.room_stream_enabled ? "true" : "false", s.room_listeners,
+             s.airplay_running ? "true" : "false", s.snapcast_running ? "true" : "false", e_shost,
+             o.checked ? "true" : "false", o.checking ? "true" : "false",
+             o.in_progress ? "true" : "false", (double)o.progress,
+             o.update_available ? "true" : "false", o.trial_active ? "true" : "false",
+             o.current_version, o.latest_version, e_sum, e_rurl, e_oerr);
+    send_json(fd, 200, buf);
+    free(buf);
+}
+
+static void handle_alarms_get(int fd)
+{
+    struct local_alarm al[ALARMS_MAX];
+    int n = alarms_list(al, ALARMS_MAX);
+    char *buf = malloc(16384);
+    if (!buf) {
+        send_json(fd, 500, "{\"error\":\"oom\"}");
+        return;
+    }
+    size_t pos = 0;
+    pos += (size_t)snprintf(buf + pos, 16384 - pos, "{\"alarms\":[");
+    for (int i = 0; i < n; i++) {
+        char el[160], es[340], ed[128];
+        web_json_escape(al[i].label, el, sizeof(el));
+        web_json_escape(al[i].sound, es, sizeof(es));
+        web_json_escape(al[i].led, ed, sizeof(ed));
+        if (pos + 640 >= 16384)
+            break;
+        pos += (size_t)snprintf(buf + pos, 16384 - pos,
+                                "%s{\"id\":%d,\"enabled\":%s,\"hour\":%d,\"minute\":%d,"
+                                "\"days\":%d,\"label\":\"%s\",\"sound\":\"%s\",\"led\":\"%s\"}",
+                                i ? "," : "", al[i].id, al[i].enabled ? "true" : "false",
+                                al[i].hour, al[i].minute, al[i].days, el, es, ed);
+    }
+    snprintf(buf + pos, 16384 - pos, "]}");
+    send_json(fd, 200, buf);
+    free(buf);
+}
+
+static void handle_logs(int fd)
+{
+    char *raw = malloc(16384);
+    char *esc = malloc(32768);
+    if (!raw || !esc) {
+        free(raw); free(esc);
+        send_json(fd, 500, "{\"error\":\"oom\"}");
+        return;
+    }
+    sat_recent_logs(raw, 16384);
+    web_json_escape(raw, esc, 32760);
+    size_t total = strlen(esc) + 32;
+    char *out = malloc(total);
+    if (out) {
+        snprintf(out, total, "{\"logs\":\"%s\"}", esc);
+        send_json(fd, 200, out);
+        free(out);
+    }
+    free(raw);
+    free(esc);
+}
+
+/* ---- Embedded Single-Page Web UI ---------------------------------------- */
+
+static const char INDEX_HTML[] =
+"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
+"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+"<title>Echo Doppler — Control Panel</title>"
+"<style>"
+":root{--bg:#0d1117;--card:#161b22;--bd:#30363d;--tx:#e6edf3;--mut:#8b949e;--ac:#38bdf8;--ok:#3fb950;--warn:#d29922;--err:#f85149;}"
+"*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.45 system-ui,-apple-system,sans-serif}"
+"header{padding:14px 20px;border-bottom:1px solid var(--bd);display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;background:#0b0f14}"
+"h1{margin:0;font-size:18px;display:flex;align-items:center;gap:8px}"
+".badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;background:#21262d;color:var(--mut)}"
+".badge.ok{background:rgba(63,185,80,.18);color:var(--ok)}.badge.warn{background:rgba(210,153,34,.2);color:var(--warn)}.badge.err{background:rgba(248,81,73,.2);color:var(--err)}"
+"main{max-width:1080px;margin:0 auto;padding:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:14px}"
+".card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px}"
+".card h2{margin:0 0 12px;font-size:15px;color:var(--ac);display:flex;justify-content:space-between;align-items:center}"
+"label{display:block;font-size:12px;color:var(--mut);margin:8px 0 4px}"
+"input[type=text],input[type=password],input[type=number],input[type=time],select{width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--bd);background:#0d1117;color:var(--tx)}"
+"button{background:#21262d;color:var(--tx);border:1px solid var(--bd);border-radius:8px;padding:7px 12px;cursor:pointer;font-weight:600}"
+"button:hover{border-color:var(--ac)}button.pri{background:var(--ac);color:#06121c;border-color:var(--ac)}"
+"button.danger{background:rgba(248,81,73,.15);color:var(--err);border-color:var(--err)}"
+".row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px}"
+".kv{display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid rgba(48,54,61,.5);font-size:13px}"
+".kv span:first-child{color:var(--mut)}"
+".days{display:flex;gap:4px;flex-wrap:wrap;margin:6px 0}"
+".days label{margin:0;display:inline-flex;align-items:center;gap:3px;padding:3px 6px;border:1px solid var(--bd);border-radius:6px;cursor:pointer;color:var(--tx)}"
+"pre{background:#090c10;border:1px solid var(--bd);border-radius:8px;padding:10px;max-height:220px;overflow:auto;font:11.5px/1.4 ui-monospace,monospace;white-space:pre-wrap;margin:8px 0 0}"
+".bar{height:8px;background:#21262d;border-radius:999px;overflow:hidden;margin:8px 0}.bar>div{height:100%;background:var(--ac);transition:width .3s}"
+".wide{grid-column:1/-1}"
+".toast{position:fixed;bottom:16px;right:16px;background:#1f2937;border:1px solid var(--ac);padding:10px 14px;border-radius:10px;display:none;z-index:99}"
+"</style></head><body>"
+"<header><h1><span id='hdrName'>Echo</span> <span id='hdrVer' class='badge'>v0</span> <span id='hdrState' class='badge'>...</span></h1>"
+"<div class='row' style='margin:0'><span id='hdrHA' class='badge'>HA</span><span id='hdrTrial' class='badge warn' style='display:none'>OTA TRIAL</span>"
+"<button onclick='api(\"/api/stop-ringing\")'>Stop Ringing</button><button onclick='api(\"/api/restart\")'>Restart</button><button class='danger' onclick='if(confirm(\"Reboot Echo?\"))api(\"/api/reboot\")'>Reboot</button></div></header>"
+"<main>"
+"<section class='card'><h2>Voice &amp; Audio</h2>"
+"<label>Volume: <b id='volVal'>0%</b></label>"
+"<input id='volSlider' type='range' min='0' max='100' value='40' style='width:100%' oninput='volVal.textContent=this.value+\"%\"' onchange='api(\"/api/volume\",\"value=\"+this.value)'>"
+"<div class='row'><button id='btnSpkMute' onclick='toggleSpkMute()'>Speaker Mute</button><button id='btnMicMute' onclick='toggleMicMute()'>Mic Mute</button></div>"
+"<label>Wake Word (offline DSP)</label>"
+"<select id='wwSel' onchange='api(\"/api/wake-word\",\"id=\"+encodeURIComponent(this.value))'>"
+"<option value='alexa'>Alexa</option><option value='computer'>Computer</option><option value='echo'>Echo</option><option value='amazon'>Amazon</option></select>"
+"<div class='kv'><span>MAC</span><span id='kvMac'>-</span></div>"
+"<div class='kv'><span>Current LED</span><span id='kvLed'>-</span></div>"
+"<div class='kv'><span>Bluetooth A2DP</span><span id='kvBt'>-</span></div>"
+"<div class='row'><button class='pri' onclick='api(\"/api/bt\",\"action=pair\")'>Pair Bluetooth</button><button onclick='api(\"/api/bt\",\"action=stop\")'>Stop Discovery</button></div>"
+"</section>"
+
+"<section class='card'><h2>Multi-Room Audio</h2>"
+"<div class='kv'><span>Sendspin (Music Assistant)</span><span id='kvSs'>-</span></div>"
+"<div class='kv'><span>Pairing Token</span><code id='kvTok' style='font-size:11px'>-</code></div>"
+"<div class='row'><button id='btnSsUnpaired' onclick='toggleSsUnpaired()'>Toggle Unpaired</button></div>"
+"<hr style='border:0;border-top:1px solid var(--bd);margin:12px 0'>"
+"<div class='kv'><span>AirPlay (shairport-sync)</span><span id='kvAir'>-</span></div>"
+"<div class='row'><button onclick='api(\"/api/extras\",\"service=airplay&action=start\")'>Start AirPlay</button><button onclick='api(\"/api/extras\",\"service=airplay&action=stop\")'>Stop AirPlay</button></div>"
+"<div class='kv' style='margin-top:8px'><span>Snapcast (snapclient)</span><span id='kvSnap'>-</span></div>"
+"<label>Snapcast Server Host</label><div class='row'><input id='snapHost' type='text' placeholder='192.168.1.10' style='flex:1'>"
+"<button onclick='api(\"/api/extras\",\"service=snapcast&action=start&host=\"+encodeURIComponent(snapHost.value))'>Save &amp; Start</button>"
+"<button onclick='api(\"/api/extras\",\"service=snapcast&action=stop\")'>Stop</button></div>"
+"</section>"
+
+"<section class='card'><h2>OTA Self-Updates</h2>"
+"<div class='kv'><span>Installed</span><b id='otaCur'>-</b></div>"
+"<div class='kv'><span>Latest Release</span><b id='otaLat'>-</b></div>"
+"<div id='otaSum' style='font-size:12px;color:var(--mut);margin:8px 0'></div>"
+"<div class='bar'><div id='otaBar' style='width:0%'></div></div>"
+"<div id='otaErr' style='font-size:12px;color:var(--err)'></div>"
+"<div class='row'><button onclick='api(\"/api/ota/check\")'>Check Now</button>"
+"<button id='btnOtaInst' class='pri' onclick='if(confirm(\"Download, verify SHA-256, and install update?\"))api(\"/api/ota/install\")'>Install Update</button></div>"
+"</section>"
+
+"<section class='card'><h2>Local Alarms (Offline)</h2>"
+"<div id='alarmList'></div>"
+"<div class='row'><input id='alTime' type='time' value='07:00' style='width:120px'><input id='alLbl' type='text' placeholder='Label (e.g. Wake up)' style='flex:1'></div>"
+"<div class='days' id='alDays'>"
+"<label><input type='checkbox' value='1'>Sun</label><label><input type='checkbox' value='2'>Mon</label>"
+"<label><input type='checkbox' value='4'>Tue</label><label><input type='checkbox' value='8'>Wed</label>"
+"<label><input type='checkbox' value='16'>Thu</label><label><input type='checkbox' value='32'>Fri</label>"
+"<label><input type='checkbox' value='64'>Sat</label></div>"
+"<div class='row'><button class='pri' onclick='addAlarm()'>Add Alarm</button><button onclick='api(\"/api/alarms/test\")'>Test Ring</button></div>"
+"</section>"
+
+"<section class='card'><h2>LED Ring Studio</h2>"
+"<label>Stock Animations (/usr/local/etc/ledd)</label>"
+"<select id='ledSel'></select>"
+"<div class='row'><button class='pri' onclick='api(\"/api/led/preview\",\"pattern=\"+encodeURIComponent(ledSel.value))'>Preview Live</button>"
+"<button onclick='api(\"/api/led/preview\",\"pattern=\")'>Restore Normal</button></div>"
+"</section>"
+
+"<section class='card'><h2>Room Audio Monitor (Opt-In)</h2>"
+"<div class='kv'><span>Status</span><span id='kvRoom'>Off</span></div>"
+"<div class='row'><button id='btnRoom' onclick='toggleRoom()'>Enable Monitor</button></div>"
+"<div id='roomPlayerWrap' style='margin-top:10px;display:none'>"
+"<audio id='roomAudio' controls style='width:100%'></audio>"
+"<div style='font-size:11px;color:var(--mut);margin-top:4px'>Hardware mute immediately cuts the stream.</div></div>"
+"</section>"
+
+"<section class='card'><h2>Wi-Fi &amp; Satellite Settings</h2>"
+"<label>Wi-Fi Network (SSID)</label><div class='row'><input id='wifiSsid' type='text' placeholder='Your Wi-Fi' style='flex:1'><button onclick='scanWifi()'>Scan</button></div>"
+"<div id='wifiList' class='row'></div>"
+"<label>Wi-Fi Password</label><input id='wifiPsk' type='password' placeholder='8-63 chars (blank for open)'>"
+"<div class='row'><button class='pri' onclick='saveWifi()'>Save Wi-Fi</button></div>"
+"<hr style='border:0;border-top:1px solid var(--bd);margin:12px 0'>"
+"<label>Home Assistant Allowed IPs (comma-separated)</label><input id='cfgAllow' type='text'>"
+"<label>Friendly Name</label><input id='cfgFname' type='text'>"
+"<div class='row'><label style='flex:1'>Mic Gain (dB)<input id='cfgGain' type='number' min='-20' max='48'></label>"
+"<label style='flex:1'>Even Volume<select id='cfgEven'><option value='1'>On</option><option value='0'>Off</option></select></label></div>"
+"<div class='row'><button class='pri' onclick='saveCfg()'>Save Config</button></div>"
+"</section>"
+
+"<section class='card wide'><h2>Live Logs <button onclick='loadLogs()' style='font-size:12px'>Refresh</button></h2>"
+"<pre id='logBox'>Loading...</pre></section>"
+"</main><div id='toast' class='toast'></div>"
+"<script>"
+"let S={};const tok=new URLSearchParams(location.search).get('token')||'';"
+"function hdrs(){const h={'Content-Type':'application/x-www-form-urlencoded'};if(tok)h['Authorization']='Bearer '+tok;return h;}"
+"function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',2600);}"
+"async function api(p,body){const r=await fetch(p,{method:body!==undefined?'POST':'POST',headers:hdrs(),body:body||''});const d=await r.json().catch(()=>({}));if(!r.ok)toast(d.error||'Error '+r.status);else if(d.message)toast(d.message);refresh();return d;}"
+"async function refresh(){try{const r=await fetch('/api/status',{headers:hdrs()});if(!r.ok)return;S=await r.json();"
+"hdrName.textContent=S.friendly_name||S.name;hdrVer.textContent='v'+S.version;hdrState.textContent=S.state;"
+"hdrHA.textContent=S.ha_connected?'HA Connected':'HA Disconnected';hdrHA.className='badge '+(S.ha_connected?'ok':'warn');"
+"hdrTrial.style.display=S.ota.trial_active?'inline-block':'none';"
+"volSlider.value=S.volume;volVal.textContent=S.volume+'%';"
+"btnSpkMute.textContent=S.speaker_muted?'Unmute Speaker':'Mute Speaker';"
+"btnMicMute.textContent=S.mic_muted?'Unmute Mics (HW)':'Mute Mics (HW)';"
+"btnMicMute.className=S.mic_muted?'danger':'';"
+"wwSel.value=S.wake_word;kvMac.textContent=S.mac;kvLed.textContent=S.led_current||'-';"
+"kvBt.textContent=S.bt_discoverable?'Discoverable':'Idle';"
+"kvSs.textContent=!S.sendspin_enabled?'Disabled':(S.sendspin_linked?'Linked':'Waiting');"
+"kvTok.textContent=S.sendspin_token||'-';"
+"btnSsUnpaired.textContent='Unpaired Servers: '+(S.sendspin_unpaired?'ON':'OFF');"
+"kvAir.textContent=S.airplay_running?'Running':'Stopped';"
+"kvSnap.textContent=S.snapcast_running?'Running':'Stopped';"
+"if(document.activeElement!==snapHost&&S.snapcast_host)snapHost.value=S.snapcast_host;"
+"otaCur.textContent='v'+S.ota.current_version;otaLat.textContent=S.ota.checked?'v'+S.ota.latest_version:'Not checked';"
+"otaSum.textContent=S.ota.summary||'';otaErr.textContent=S.ota.last_error||'';"
+"otaBar.style.width=(S.ota.in_progress?S.ota.progress:0)+'%';"
+"btnOtaInst.disabled=S.ota.in_progress||S.ota.checking;"
+"kvRoom.textContent=S.mic_muted?'Blocked (Mic Muted)':(S.room_stream_enabled?(S.room_listeners?'Streaming':'Enabled (Idle)'):'Off');"
+"btnRoom.textContent=S.room_stream_enabled?'Disable Monitor':'Enable Monitor';"
+"const showAudio=S.room_stream_enabled&&!S.mic_muted;roomPlayerWrap.style.display=showAudio?'block':'none';"
+"if(showAudio&&!roomAudio.src){roomAudio.src='/api/audio/stream.wav'+(tok?'?token='+encodeURIComponent(tok):'');}"
+"if(!showAudio&&roomAudio.src){roomAudio.pause();roomAudio.removeAttribute('src');roomAudio.load();}"
+"if(document.activeElement!==cfgAllow)cfgAllow.value=S.allow||'';"
+"if(document.activeElement!==cfgFname)cfgFname.value=S.friendly_name||'';"
+"if(document.activeElement!==cfgGain)cfgGain.value=S.mic_gain_db;"
+"if(document.activeElement!==cfgEven)cfgEven.value=S.even_volume?'1':'0';"
+"}catch(e){}}"
+"function toggleSpkMute(){api('/api/speaker-mute','value='+(S.speaker_muted?0:1));}"
+"function toggleMicMute(){api('/api/mic-mute','value='+(S.mic_muted?0:1));}"
+"function toggleSsUnpaired(){api('/api/sendspin','unpaired='+(S.sendspin_unpaired?0:1));}"
+"function toggleRoom(){api('/api/room-stream','enabled='+(S.room_stream_enabled?0:1));}"
+"async function loadAlarms(){const r=await fetch('/api/alarms',{headers:hdrs()});if(!r.ok)return;const d=await r.json();const ds=['Su','Mo','Tu','We','Th','Fr','Sa'];"
+"alarmList.innerHTML=(d.alarms||[]).map(a=>{const dd=a.days?ds.filter((_,i)=>a.days&(1<<i)).join(','):'Once';"
+"const hh=String(a.hour).padStart(2,'0'),mm=String(a.minute).padStart(2,'0');"
+"return `<div class='kv'><span><b>${hh}:${mm}</b> ${a.label||'Alarm'} (${dd})</span><span>"
+"<button onclick='api(\"/api/alarms/toggle\",\"id=${a.id}&enabled=${a.enabled?0:1}\").then(loadAlarms)'>${a.enabled?'On':'Off'}</button> "
+"<button class='danger' onclick='api(\"/api/alarms/delete\",\"id=${a.id}\").then(loadAlarms)'>X</button></span></div>`;}).join('')||'<div style=\"color:var(--mut);font-size:12px\">No local alarms</div>';}"
+"async function addAlarm(){const [h,m]=(alTime.value||'07:00').split(':');let days=0;alDays.querySelectorAll('input:checked').forEach(c=>days|=+c.value);"
+"await api('/api/alarms/add',`hour=${+h}&minute=${+m}&days=${days}&label=${encodeURIComponent(alLbl.value)}`);alLbl.value='';loadAlarms();}"
+"async function loadLeds(){const r=await fetch('/api/led/patterns',{headers:hdrs()});if(!r.ok)return;const d=await r.json();"
+"ledSel.innerHTML=(d.patterns||[]).map(p=>`<option value='${p}'>${p}</option>`).join('');}"
+"async function scanWifi(){wifiList.innerHTML='<span style=\"color:var(--mut)\">Scanning...</span>';const r=await fetch('/api/wifi/scan',{headers:hdrs()});const d=await r.json();"
+"wifiList.innerHTML=(d.networks||[]).map(n=>`<button onclick='wifiSsid.value=${JSON.stringify(n)}'>${n}</button>`).join('')||'<span style=\"color:var(--mut)\">None found</span>';}"
+"async function saveWifi(){await api('/api/wifi/save',`ssid=${encodeURIComponent(wifiSsid.value)}&psk=${encodeURIComponent(wifiPsk.value)}`);wifiPsk.value='';}"
+"async function saveCfg(){await api('/api/config',`allow=${encodeURIComponent(cfgAllow.value)}&friendly_name=${encodeURIComponent(cfgFname.value)}&mic_gain_db=${encodeURIComponent(cfgGain.value)}&even_volume=${encodeURIComponent(cfgEven.value)}`);}"
+"async function loadLogs(){const r=await fetch('/api/logs',{headers:hdrs()});if(!r.ok)return;const d=await r.json();logBox.textContent=d.logs||'(no logs)';logBox.scrollTop=logBox.scrollHeight;}"
+"loadLeds();loadAlarms();loadLogs();refresh();setInterval(refresh,3000);"
+"</script></body></html>";
+
+/* ---- HTTP request dispatch ---------------------------------------------- */
+
+static int check_auth(const char *req, const char *query)
+{
+    if (!cfg.web_token[0])
+        return 1;
+    char want[192];
+    snprintf(want, sizeof(want), "Authorization: Bearer %s", cfg.web_token);
+    if (strstr(req, want))
+        return 1;
+    if (query && *query) {
+        char got[128];
+        if (web_form_get(query, "token", got, sizeof(got)) == 0 && strcmp(got, cfg.web_token) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static void handle_client(int fd)
+{
+    char buf[WEB_REQ_MAX];
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    ssize_t got = 0;
+    while (got < (ssize_t)sizeof(buf) - 1) {
+        ssize_t n = recv(fd, buf + got, sizeof(buf) - 1 - (size_t)got, 0);
+        if (n <= 0)
+            break;
+        got += n;
+        buf[got] = 0;
+        char *hdr_end = strstr(buf, "\r\n\r\n");
+        if (hdr_end) {
+            size_t clen = 0;
+            char *cl = strcasestr(buf, "Content-Length:");
+            if (cl && cl < hdr_end)
+                clen = (size_t)strtoul(cl + 15, NULL, 10);
+            size_t body_have = (size_t)(buf + got - (hdr_end + 4));
+            if (body_have >= clen || clen > 4096)
+                break;
+        }
+    }
+    if (got <= 0) {
+        close(fd);
+        return;
+    }
+
+    char method[16] = "", target[256] = "";
+    if (sscanf(buf, "%15s %255s", method, target) != 2) {
+        close(fd);
+        return;
+    }
+
+    char *qmark = strchr(target, '?');
+    const char *query = "";
+    if (qmark) {
+        *qmark = 0;
+        query = qmark + 1;
+    }
+    const char *body = strstr(buf, "\r\n\r\n");
+    body = body ? body + 4 : "";
+
+    /* Serve dashboard HTML without bearer header so the page can load */
+    if (!strcmp(method, "GET") && (!strcmp(target, "/") || !strcmp(target, "/index.html"))) {
+        send_resp(fd, 200, "OK", "text/html; charset=utf-8", INDEX_HTML, sizeof(INDEX_HTML) - 1);
+        close(fd);
+        return;
+    }
+
+    if (!check_auth(buf, query)) {
+        send_json(fd, 403, "{\"error\":\"unauthorized (supply ?token=... or Bearer token)\"}");
+        close(fd);
+        return;
+    }
+
+    /* Streaming audio endpoint hands off fd to dedicated thread */
+    if (!strcmp(method, "GET") && !strcmp(target, "/api/audio/stream.wav")) {
+        pthread_mutex_lock(&snap_lock);
+        int enabled = cur_snap.room_stream_enabled;
+        int muted = cur_snap.mic_muted;
+        pthread_mutex_unlock(&snap_lock);
+        if (!enabled) {
+            send_json(fd, 403, "{\"error\":\"room audio monitor is disabled\"}");
+            close(fd);
+            return;
+        }
+        if (muted) {
+            send_json(fd, 403, "{\"error\":\"microphones are muted\"}");
+            close(fd);
+            return;
+        }
+        if (atomic_fetch_add(&active_audio_streams, 1) >= 1) {
+            atomic_fetch_sub(&active_audio_streams, 1);
+            send_json(fd, 429, "{\"error\":\"another listener is already streaming\"}");
+            close(fd);
+            return;
+        }
+        struct audio_stream_arg *arg = malloc(sizeof(*arg));
+        if (!arg) {
+            atomic_fetch_sub(&active_audio_streams, 1);
+            close(fd);
+            return;
+        }
+        arg->fd = fd;
+        pthread_t th;
+        if (pthread_create(&th, NULL, audio_stream_thread, arg) == 0) {
+            pthread_detach(th);
+            return; /* fd owned by stream thread */
+        }
+        free(arg);
+        atomic_fetch_sub(&active_audio_streams, 1);
+        send_json(fd, 500, "{\"error\":\"cannot start stream thread\"}");
+        close(fd);
+        return;
+    }
+
+    struct web_cmd wc;
+    memset(&wc, 0, sizeof(wc));
+    char v1[256] = "", v2[256] = "", v3[256] = "", v4[256] = "";
+
+    if (!strcmp(method, "GET") && !strcmp(target, "/api/status")) {
+        handle_status(fd);
+    } else if (!strcmp(method, "GET") && !strcmp(target, "/api/alarms")) {
+        handle_alarms_get(fd);
+    } else if (!strcmp(method, "GET") && !strcmp(target, "/api/led/patterns")) {
+        handle_led_patterns(fd);
+    } else if (!strcmp(method, "GET") && !strcmp(target, "/api/logs")) {
+        handle_logs(fd);
+    } else if (!strcmp(method, "GET") && !strcmp(target, "/api/wifi/scan")) {
+        handle_wifi_scan(fd);
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/volume")) {
+        if (web_form_get(body, "value", v1, sizeof(v1)) == 0) {
+            wc.type = WCMD_SET_VOLUME;
+            wc.ival = atoi(v1);
+            post_cmd(&wc);
+            send_json(fd, 200, "{\"ok\":true}");
+        } else {
+            send_json(fd, 400, "{\"error\":\"missing value\"}");
+        }
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/speaker-mute")) {
+        wc.type = WCMD_SET_SPEAKER_MUTE;
+        wc.ival = (web_form_get(body, "value", v1, sizeof(v1)) == 0) ? atoi(v1) : 0;
+        post_cmd(&wc);
+        send_json(fd, 200, "{\"ok\":true}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/mic-mute")) {
+        wc.type = WCMD_SET_MIC_MUTE;
+        wc.ival = (web_form_get(body, "value", v1, sizeof(v1)) == 0) ? atoi(v1) : 0;
+        post_cmd(&wc);
+        send_json(fd, 200, "{\"ok\":true}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/wake-word")) {
+        if (web_form_get(body, "id", v1, sizeof(v1)) == 0) {
+            wc.type = WCMD_SET_WAKE_WORD;
+            strcopy(wc.sval, sizeof(wc.sval), v1);
+            post_cmd(&wc);
+            send_json(fd, 200, "{\"ok\":true,\"message\":\"Wake word updated\"}");
+        } else {
+            send_json(fd, 400, "{\"error\":\"missing id\"}");
+        }
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/stop-ringing")) {
+        wc.type = WCMD_STOP_RINGING;
+        post_cmd(&wc);
+        send_json(fd, 200, "{\"ok\":true,\"message\":\"Silenced\"}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/bt")) {
+        web_form_get(body, "action", v1, sizeof(v1));
+        if (!strcmp(v1, "pair")) {
+            wc.type = WCMD_BT_PAIRING;
+            post_cmd(&wc);
+            send_json(fd, 200, "{\"ok\":true,\"message\":\"Bluetooth pairing enabled\"}");
+        } else {
+            wc.type = WCMD_BT_DISCOVERABLE;
+            wc.ival = 0;
+            post_cmd(&wc);
+            send_json(fd, 200, "{\"ok\":true,\"message\":\"Bluetooth discovery stopped\"}");
+        }
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/sendspin")) {
+        wc.type = WCMD_SENDSPIN_UNPAIRED;
+        wc.ival = (web_form_get(body, "unpaired", v1, sizeof(v1)) == 0) ? atoi(v1) : 0;
+        post_cmd(&wc);
+        send_json(fd, 200, "{\"ok\":true}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/led/preview")) {
+        web_form_get(body, "pattern", v1, sizeof(v1));
+        if (!web_valid_pattern_name(v1)) {
+            send_json(fd, 400, "{\"error\":\"invalid pattern name\"}");
+        } else {
+            wc.type = WCMD_LED_PREVIEW;
+            strcopy(wc.sval, sizeof(wc.sval), v1);
+            post_cmd(&wc);
+            send_json(fd, 200, "{\"ok\":true,\"message\":\"LED pattern updated\"}");
+        }
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/room-stream")) {
+        wc.type = WCMD_SET_ROOM_STREAM;
+        wc.ival = (web_form_get(body, "enabled", v1, sizeof(v1)) == 0) ? atoi(v1) : 0;
+        post_cmd(&wc);
+        send_json(fd, 200, "{\"ok\":true}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/alarms/add")) {
+        int hr = web_form_get(body, "hour", v1, sizeof(v1)) == 0 ? atoi(v1) : -1;
+        int mn = web_form_get(body, "minute", v2, sizeof(v2)) == 0 ? atoi(v2) : -1;
+        int days = web_form_get(body, "days", v3, sizeof(v3)) == 0 ? atoi(v3) : 0;
+        web_form_get(body, "label", v4, sizeof(v4));
+        int id = alarms_add(hr, mn, days, 1, v4, "", "");
+        if (id > 0)
+            send_json(fd, 200, "{\"ok\":true,\"message\":\"Alarm added\"}");
+        else
+            send_json(fd, 400, "{\"error\":\"invalid alarm time or list full\"}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/alarms/toggle")) {
+        int id = web_form_get(body, "id", v1, sizeof(v1)) == 0 ? atoi(v1) : 0;
+        int en = web_form_get(body, "enabled", v2, sizeof(v2)) == 0 ? atoi(v2) : 0;
+        if (alarms_set_enabled(id, en) == 0)
+            send_json(fd, 200, "{\"ok\":true}");
+        else
+            send_json(fd, 404, "{\"error\":\"alarm not found\"}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/alarms/delete")) {
+        int id = web_form_get(body, "id", v1, sizeof(v1)) == 0 ? atoi(v1) : 0;
+        if (alarms_delete(id) == 0)
+            send_json(fd, 200, "{\"ok\":true,\"message\":\"Alarm deleted\"}");
+        else
+            send_json(fd, 404, "{\"error\":\"alarm not found\"}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/alarms/test")) {
+        wc.type = WCMD_TEST_ALARM;
+        post_cmd(&wc);
+        send_json(fd, 200, "{\"ok\":true,\"message\":\"Alarm test ringing\"}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/wifi/save")) {
+        web_form_get(body, "ssid", v1, sizeof(v1));
+        web_form_get(body, "psk", v2, sizeof(v2));
+        if (write_wifi_config(v1, v2) == 0)
+            send_json(fd, 200, "{\"ok\":true,\"message\":\"Wi-Fi saved & reconfiguring\"}");
+        else
+            send_json(fd, 400, "{\"error\":\"invalid SSID or password (8-63 chars)\"}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/config")) {
+        int any = 0;
+        if (web_form_get(body, "allow", v1, sizeof(v1)) == 0 && (!v1[0] || web_valid_host_token(v1))) {
+            memset(&wc, 0, sizeof(wc));
+            wc.type = WCMD_APPLY_CONFIG; strcopy(wc.sval, sizeof(wc.sval), "allow"); strcopy(wc.sval2, sizeof(wc.sval2), v1);
+            post_cmd(&wc); any = 1;
+        }
+        if (web_form_get(body, "friendly_name", v2, sizeof(v2)) == 0 && v2[0]) {
+            memset(&wc, 0, sizeof(wc));
+            wc.type = WCMD_APPLY_CONFIG; strcopy(wc.sval, sizeof(wc.sval), "friendly_name"); strcopy(wc.sval2, sizeof(wc.sval2), v2);
+            post_cmd(&wc); any = 1;
+        }
+        if (web_form_get(body, "mic_gain_db", v3, sizeof(v3)) == 0 && v3[0]) {
+            memset(&wc, 0, sizeof(wc));
+            wc.type = WCMD_APPLY_CONFIG; strcopy(wc.sval, sizeof(wc.sval), "mic_gain_db"); strcopy(wc.sval2, sizeof(wc.sval2), v3);
+            post_cmd(&wc); any = 1;
+        }
+        if (web_form_get(body, "even_volume", v4, sizeof(v4)) == 0 && v4[0]) {
+            memset(&wc, 0, sizeof(wc));
+            wc.type = WCMD_APPLY_CONFIG; strcopy(wc.sval, sizeof(wc.sval), "even_volume"); strcopy(wc.sval2, sizeof(wc.sval2), v4);
+            post_cmd(&wc); any = 1;
+        }
+        if (any)
+            send_json(fd, 200, "{\"ok\":true,\"message\":\"Config saved\"}");
+        else
+            send_json(fd, 400, "{\"error\":\"no valid settings provided\"}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/extras")) {
+        web_form_get(body, "service", v1, sizeof(v1));
+        web_form_get(body, "action", v2, sizeof(v2));
+        web_form_get(body, "host", v3, sizeof(v3));
+        const char *act = !strcmp(v2, "start") ? "enable" : (!strcmp(v2, "stop") ? "disable" : NULL);
+        if (!act) {
+            send_json(fd, 400, "{\"error\":\"invalid action\"}");
+        } else if (!strcmp(v1, "airplay")) {
+            if (service_control("/etc/init.d/S70airplay", act) == 0)
+                send_json(fd, 200, "{\"ok\":true,\"message\":\"AirPlay updated\"}");
+            else
+                send_json(fd, 503, "{\"error\":\"AirPlay (shairport-sync) not installed on this image\"}");
+        } else if (!strcmp(v1, "snapcast")) {
+            if (v3[0] && save_snapcast_host(v3) < 0) {
+                send_json(fd, 400, "{\"error\":\"invalid Snapcast host\"}");
+            } else if (service_control("/etc/init.d/S75snapclient", act) == 0) {
+                send_json(fd, 200, "{\"ok\":true,\"message\":\"Snapcast updated\"}");
+            } else {
+                send_json(fd, 503, "{\"error\":\"Snapcast (snapclient) not installed on this image\"}");
+            }
+        } else {
+            send_json(fd, 400, "{\"error\":\"unknown service\"}");
+        }
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/ota/check")) {
+        wc.type = WCMD_OTA_CHECK;
+        post_cmd(&wc);
+        send_json(fd, 200, "{\"ok\":true,\"message\":\"Checking for updates...\"}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/ota/install")) {
+        wc.type = WCMD_OTA_INSTALL;
+        post_cmd(&wc);
+        send_json(fd, 200, "{\"ok\":true,\"message\":\"Downloading & verifying update...\"}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/restart")) {
+        wc.type = WCMD_RESTART;
+        post_cmd(&wc);
+        send_json(fd, 200, "{\"ok\":true,\"message\":\"Restarting echo-satellite...\"}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/reboot")) {
+        wc.type = WCMD_REBOOT;
+        post_cmd(&wc);
+        send_json(fd, 200, "{\"ok\":true,\"message\":\"Rebooting Echo...\"}");
+    } else {
+        send_json(fd, 404, "{\"error\":\"not found\"}");
+    }
+    close(fd);
+}
+
+static void *server_loop(void *arg)
+{
+    (void)arg;
+    while (!atomic_load(&web_quit)) {
+        struct sockaddr_storage ss;
+        socklen_t sl = sizeof(ss);
+        int fd = accept(srv_fd, (struct sockaddr *)&ss, &sl);
+        if (fd < 0) {
+            if (errno == EINTR)
+                continue;
+            if (atomic_load(&web_quit))
+                break;
+            usleep(50000);
+            continue;
+        }
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        handle_client(fd);
+    }
+    return NULL;
+}
+
+int web_init(void)
+{
+    if (cfg.web_port <= 0)
+        return -1;
+
+    if (pipe(ev_pipe) < 0)
+        return -1;
+    fcntl(ev_pipe[0], F_SETFL, O_NONBLOCK);
+    fcntl(ev_pipe[1], F_SETFL, O_NONBLOCK);
+    fcntl(ev_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(ev_pipe[1], F_SETFD, FD_CLOEXEC);
+
+    int one = 1, zero = 0, fd;
+    fd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd >= 0) {
+        struct sockaddr_in6 a6;
+        memset(&a6, 0, sizeof(a6));
+        a6.sin6_family = AF_INET6;
+        a6.sin6_port = htons((uint16_t)cfg.web_port);
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+        if (bind(fd, (struct sockaddr *)&a6, sizeof(a6)) < 0) {
+            close(fd);
+            fd = -1;
+        }
+    }
+    if (fd < 0) {
+        struct sockaddr_in a4;
+        memset(&a4, 0, sizeof(a4));
+        a4.sin_family = AF_INET;
+        a4.sin_port = htons((uint16_t)cfg.web_port);
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            close(ev_pipe[0]); close(ev_pipe[1]);
+            ev_pipe[0] = ev_pipe[1] = -1;
+            return -1;
+        }
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind(fd, (struct sockaddr *)&a4, sizeof(a4)) < 0) {
+            loge("web: cannot bind port %d: %s", cfg.web_port, strerror(errno));
+            close(fd);
+            close(ev_pipe[0]); close(ev_pipe[1]);
+            ev_pipe[0] = ev_pipe[1] = -1;
+            return -1;
+        }
+    }
+    if (listen(fd, 8) < 0) {
+        close(fd);
+        close(ev_pipe[0]); close(ev_pipe[1]);
+        ev_pipe[0] = ev_pipe[1] = -1;
+        return -1;
+    }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    srv_fd = fd;
+    atomic_store(&web_quit, 0);
+
+    if (pthread_create(&srv_thread, NULL, server_loop, NULL) != 0) {
+        close(srv_fd);
+        srv_fd = -1;
+        close(ev_pipe[0]); close(ev_pipe[1]);
+        ev_pipe[0] = ev_pipe[1] = -1;
+        return -1;
+    }
+    srv_started = 1;
+    logi("web: listening on http://0.0.0.0:%d/", cfg.web_port);
+    return ev_pipe[0];
+}
+
+void web_stop(void)
+{
+    atomic_store(&web_quit, 1);
+    if (srv_fd >= 0) {
+        shutdown(srv_fd, SHUT_RDWR);
+        close(srv_fd);
+        srv_fd = -1;
+    }
+    if (srv_started) {
+        pthread_join(srv_thread, NULL);
+        srv_started = 0;
+    }
+    if (ev_pipe[0] >= 0) { close(ev_pipe[0]); ev_pipe[0] = -1; }
+    if (ev_pipe[1] >= 0) { close(ev_pipe[1]); ev_pipe[1] = -1; }
+}

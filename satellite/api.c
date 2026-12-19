@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "sat.h"
+#include "ota.h"
 
 #define API_MAJOR 1
 #define API_MINOR 14
@@ -37,7 +38,9 @@ enum {
     MSG_LIST_BUTTON = 61, MSG_BUTTON_COMMAND = 62,
     MSG_LIST_MEDIA_PLAYER = 63, MSG_MEDIA_PLAYER_STATE = 64, MSG_MEDIA_PLAYER_COMMAND = 65,
     MSG_VA_SUBSCRIBE = 89, MSG_VA_REQUEST = 90, MSG_VA_RESPONSE = 91, MSG_VA_EVENT = 92,
-    MSG_VA_AUDIO = 106, MSG_VA_TIMER = 115, MSG_VA_ANNOUNCE = 119,
+    MSG_VA_AUDIO = 106, MSG_VA_TIMER = 115,
+    MSG_LIST_UPDATE = 116, MSG_UPDATE_STATE = 117, MSG_UPDATE_COMMAND = 118,
+    MSG_VA_ANNOUNCE = 119,
     MSG_VA_ANNOUNCE_FINISHED = 120, MSG_VA_CONFIG_REQ = 121, MSG_VA_CONFIG_RESP = 122,
     MSG_VA_SET_CONFIG = 123,
 };
@@ -68,6 +71,8 @@ enum {
 #define TOKEN_KEY         0x65636806u   /* text sensor: Sendspin pairing token */
 #define BT_PAIRING_KEY    0x65636807u   /* button: make Echo discoverable as A2DP sink */
 #define BT_DISCOVERABLE_KEY 0x65636808u /* switch: Bluetooth discoverable on/off */
+#define UPDATE_KEY        0x65636809u   /* update: OTA firmware update entity */
+#define ROOM_STREAM_KEY   0x6563680au   /* switch: opt-in room audio monitor */
 
 #define MAX_CONN 4
 #define RX_MAX (64 * 1024)
@@ -262,6 +267,22 @@ static void send_entities(struct conn *c)
     pb_str(&scratch, 5, "mdi:bluetooth-connect");
     conn_send(c, MSG_LIST_BUTTON, &scratch);
 
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "room_monitor");
+    pb_fixed32(&scratch, 2, ROOM_STREAM_KEY);
+    pb_str(&scratch, 3, "Room monitor");
+    pb_str(&scratch, 5, "mdi:ear-hearing");
+    conn_send(c, MSG_LIST_SWITCH, &scratch);
+
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "firmware_update");
+    pb_fixed32(&scratch, 2, UPDATE_KEY);
+    pb_str(&scratch, 3, "Firmware");
+    pb_str(&scratch, 5, "mdi:package-up");
+    pb_uint(&scratch, 7, 1);            /* ENTITY_CATEGORY_CONFIG */
+    pb_str(&scratch, 8, "firmware");
+    conn_send(c, MSG_LIST_UPDATE, &scratch);
+
     conn_send(c, MSG_LIST_ENTITIES_DONE, NULL);
 }
 
@@ -315,6 +336,39 @@ void api_bluetooth_state(void)
         if (conns[i].fd >= 0 && conns[i].states)
             send_bool_state(&conns[i], MSG_SWITCH_STATE, BT_DISCOVERABLE_KEY,
                             sat_bluetooth_discoverable());
+}
+
+void api_room_stream_state(void)
+{
+    for (int i = 0; i < MAX_CONN; i++)
+        if (conns[i].fd >= 0 && conns[i].states)
+            send_bool_state(&conns[i], MSG_SWITCH_STATE, ROOM_STREAM_KEY,
+                            sat_room_stream_enabled());
+}
+
+static void send_update_state(struct conn *c)
+{
+    struct ota_status o;
+    ota_get_status(&o);
+    pb_reset(&scratch);
+    pb_fixed32(&scratch, 1, UPDATE_KEY);
+    pb_uint(&scratch, 3, o.in_progress ? 1 : 0);
+    pb_uint(&scratch, 4, o.has_progress ? 1 : 0);
+    if (o.has_progress)
+        pb_float(&scratch, 5, o.progress);
+    pb_str(&scratch, 6, o.current_version);
+    pb_str(&scratch, 7, o.latest_version[0] ? o.latest_version : o.current_version);
+    pb_str(&scratch, 8, "echoroot-doppler");
+    pb_str(&scratch, 9, o.summary);
+    pb_str(&scratch, 10, o.release_url);
+    conn_send(c, MSG_UPDATE_STATE, &scratch);
+}
+
+void api_update_state(void)
+{
+    for (int i = 0; i < MAX_CONN; i++)
+        if (conns[i].fd >= 0 && conns[i].states)
+            send_update_state(&conns[i]);
 }
 
 static void send_media_state(struct conn *c)
@@ -509,6 +563,8 @@ static void on_entity_command(int type, const uint8_t *p, size_t len)
         sat_sendspin_unpaired(on);
     else if (type == MSG_SWITCH_COMMAND && key == BT_DISCOVERABLE_KEY)
         sat_bluetooth_set_discoverable(on);
+    else if (type == MSG_SWITCH_COMMAND && key == ROOM_STREAM_KEY)
+        sat_room_stream_command(on);
     else if (type == MSG_BUTTON_COMMAND && key == STOP_RINGING_KEY)
         sat_stop_ringing();
     else if (type == MSG_BUTTON_COMMAND && key == BT_PAIRING_KEY)
@@ -564,9 +620,24 @@ static void handle(struct conn *c, int type, const uint8_t *p, size_t len)
         send_bool_state(c, MSG_SWITCH_STATE, MUTE_KEY, sat_mic_muted());
         send_bool_state(c, MSG_SWITCH_STATE, UNPAIRED_KEY, cfg.sendspin && sendspin_unpaired(-1));
         send_bool_state(c, MSG_SWITCH_STATE, BT_DISCOVERABLE_KEY, sat_bluetooth_discoverable());
+        send_bool_state(c, MSG_SWITCH_STATE, ROOM_STREAM_KEY, sat_room_stream_enabled());
+        send_update_state(c);
         send_token_state(c);
         send_bool_state(c, MSG_BINARY_SENSOR_STATE, RINGING_KEY, sat_ringing());
         break;
+    case MSG_UPDATE_COMMAND: {
+        uint32_t key = 0;
+        int cmd = 0;
+        while (pb_next(&r, &f) > 0) {
+            if (f.num == 1 && f.wire == 5)
+                key = (uint32_t)f.v;
+            else if (f.num == 2 && f.wire == 0)
+                cmd = (int)f.v;
+        }
+        if (key == UPDATE_KEY)
+            sat_update_command(cmd);
+        break;
+    }
     case MSG_MEDIA_PLAYER_COMMAND:
         on_media_command(p, len);
         break;

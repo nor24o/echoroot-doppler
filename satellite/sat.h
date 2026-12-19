@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAT_VERSION "0.1.0"
+#define SAT_VERSION "0.2.0"
 #define ESPHOME_VERSION "2026.11.0"   /* release line of the api.proto we follow */
 
 /* ---- util.c ----------------------------------------------------------- */
@@ -78,6 +78,21 @@ struct config {
     int sendspin_output_latency_ms;
     int sendspin_unpaired;       /* -1: keep the state file, 0/1: force */
     char sendspin_codecs[64];
+
+    /* Built-in Web UI, OTA self-updater, local alarms, LED studio, room monitor */
+    int web_port;                /* HTTP port for built-in Web UI (0 disables) */
+    char web_token[96];          /* optional bearer/query token for /api/* */
+    char wpa_conf[128];          /* wpa_supplicant.conf path managed by Web UI */
+    char led_dir[128];           /* directory of stock .animation files */
+    char led_monitor[48];        /* LED pattern while room audio monitor streams */
+    char alarms_file[128];       /* persisted standalone local alarms */
+    int room_stream;             /* opt-in room audio monitor (0 = off by default) */
+
+    char ota_manifest_url[512];  /* GitHub Releases manifest.json URL */
+    int ota_check_hours;         /* periodic update check interval (0 = manual only) */
+    char ota_binary_path[160];   /* path to installed echo-satellite binary */
+    char ota_trial_file[160];    /* trial rollback marker shared with S60satellite */
+    int ota_trial_commit_s;      /* healthy uptime seconds before committing trial */
 };
 extern struct config cfg;
 
@@ -118,6 +133,9 @@ int mic_open(void);
 int mic_seek(uint64_t seq);      /* start reading at sample sequence number */
 void mic_seek_now(void);
 int mic_read(int16_t *buf, int max_samples);   /* samples read, 0 if none */
+int mic_monitor_start(void);     /* independent reader handle for opt-in room stream */
+int mic_monitor_read(int16_t *buf, int max_samples);
+void mic_set_gain_db(int db);
 
 /* ---- bus.c: D-Bus system bus (Amazon "lipc") --------------------------- */
 
@@ -166,6 +184,8 @@ void api_mute_state(void);       /* tell Home Assistant the "Mute" switch's stat
 void api_ring_state(void);       /* ... and the "Timer ringing" sensor's */
 void api_sendspin_state(void);   /* ... and the Sendspin unpaired switch / pairing token */
 void api_bluetooth_state(void);  /* ... and the Bluetooth discoverable switch */
+void api_update_state(void);     /* ... and the OTA firmware Update entity */
+void api_room_stream_state(void);/* ... and the opt-in Room monitor switch */
 
 /* ---- main.c: callbacks into the state machine -------------------------- */
 
@@ -194,6 +214,13 @@ void sat_bluetooth_set_discoverable(int on);      /* Home Assistant's "Bluetooth
 int sat_bluetooth_discoverable(void);
 void sat_bluetooth_pairing_changed(int pairing);  /* btmd PairingModeChanged signal */
 void sat_sendspin_unpaired(int on);               /* Home Assistant's "Sendspin unpaired" switch */
+void sat_update_command(int cmd);                 /* Home Assistant's "Firmware" Update entity (1=update, 2=check) */
+void sat_room_stream_command(int on);             /* Home Assistant's "Room monitor" switch */
+int  sat_room_stream_enabled(void);
+
+struct local_alarm;
+void sat_local_alarm_fired(const struct local_alarm *alarm);
+void sat_recent_logs(char *out, size_t cap);
 
 struct wake_word {
     const char *id, *phrase, *model;

@@ -2,12 +2,15 @@
 #
 # Starts Amazon's wake-word daemon (asrd) and echo-satellite, each restarted
 # if it exits. Runs after S30misto (audio, LEDs, buttons) and S50pulseaudio.
+# Includes OTA trial rollback: if echo-satellite crashes 3 times while
+# /etc/echo-satellite.trial exists, /usr/bin/echo-satellite.prev is restored.
 # See ASRD.md and satellite/README.md.
 #
 
 DAEMON=${DAEMON:-/usr/bin/echo-satellite}
 ASRD=${ASRD:-/usr/local/bin/asrd}
 PIDDIR=${PIDDIR:-/var/run}
+TRIAL_FILE=${TRIAL_FILE:-/etc/echo-satellite.trial}
 
 # supervise <name> <command...>: run the command, start it again 2 s after it exits
 supervise() {
@@ -19,6 +22,22 @@ supervise() {
 			"$@" &
 			child=$!
 			wait $child
+			rc=$?
+			# OTA trial watchdog for echo-satellite: roll back after 3 unexpected exits
+			# Exit code 42 is reserved for intentional OTA restart after binary swap.
+			if [ "$name" = "echo-satellite" ] && [ "$rc" -ne 42 ] && [ -f "$TRIAL_FILE" ] && [ -x "${DAEMON}.prev" ]; then
+				tries=$(cat "$TRIAL_FILE" 2>/dev/null || echo 0)
+				tries=$((tries + 1))
+				if [ "$tries" -ge 3 ]; then
+					logger -t echo-satellite "OTA trial failed ($tries exits, last rc=$rc); rolling back to ${DAEMON}.prev" 2>/dev/null || true
+					cp -f "${DAEMON}.prev" "$DAEMON"
+					chmod 0755 "$DAEMON"
+					rm -f "$TRIAL_FILE"
+					sync
+				else
+					echo "$tries" > "$TRIAL_FILE"
+				fi
+			fi
 			sleep 2
 		done
 	) >/dev/null 2>&1 &

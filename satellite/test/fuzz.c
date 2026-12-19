@@ -17,6 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "sat.h"
+#include "ota.h"
 struct config cfg = { .name = "fuzz", .mac = "02:00:00:00:00:01", .port = 16053, .tts_rate = 48000, .friendly_name = "F" };
 int log_level = -1;
 const struct wake_word wake_words[] = { { "computer", "Computer", "COMPUTER" } };
@@ -38,6 +39,16 @@ int sat_mic_muted(void) { return 0; }
 void sat_mute_command(int m) { calls += m; api_mute_state(); }
 int sat_ringing(void) { return 1; }
 void sat_stop_ringing(void) { calls++; api_ring_state(); }
+void sat_bluetooth_pairing(void) { calls++; }
+void sat_bluetooth_set_discoverable(int on) { calls += on; api_bluetooth_state(); }
+int sat_bluetooth_discoverable(void) { return 0; }
+void sat_sendspin_unpaired(int on) { calls += on; api_sendspin_state(); }
+void sat_update_command(int cmd) { calls += cmd; api_update_state(); }
+void sat_room_stream_command(int on) { calls += on; api_room_stream_state(); }
+int sat_room_stream_enabled(void) { return 0; }
+void sendspin_pairing_token(char *out, size_t cap) { strcopy(out, cap, "tok"); }
+int sendspin_unpaired(int set) { (void)set; return 0; }
+void ota_get_status(struct ota_status *out) { memset(out, 0, sizeof(*out)); strcopy(out->current_version, sizeof(out->current_version), SAT_VERSION); }
 
 static int client(void)
 {
@@ -59,7 +70,7 @@ static size_t varint(uint8_t *p, uint64_t v) { size_t n = 0; do { p[n] = v & 0x7
 
 int main(int argc, char **argv)
 {
-    static const int types[] = { 1, 3, 5, 6, 7, 8, 9, 11, 20, 28, 33, 62, 65, 89, 91, 92, 106, 115, 119, 121, 123, 200 };
+    static const int types[] = { 1, 3, 5, 6, 7, 8, 9, 11, 20, 28, 33, 62, 65, 89, 91, 92, 106, 115, 118, 119, 121, 123, 200 };
     unsigned iters = argc > 1 ? atoi(argv[1]) : 20000;
     uint8_t buf[70000], sink[65536];
     srand(argc > 2 ? atoi(argv[2]) : 1);

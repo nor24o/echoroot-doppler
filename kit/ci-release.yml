@@ -1,0 +1,126 @@
+name: CI & OTA Release
+
+on:
+  push:
+    branches: [ master, main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  unit-and-fuzz-tests:
+    name: Host Unit Tests & API Fuzzer (ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc libcurl4-openssl-dev libdbus-1-dev libpulse-dev libopus-dev
+
+      - name: Build & run unit/integration tests (OTA, Alarms, Web UI, ESPHome Update)
+        working-directory: satellite/test
+        run: |
+          gcc -std=gnu11 -D_GNU_SOURCE -DOTA_ALLOW_NATIVE_ELF -g -O1 \
+            -Wall -Wextra -Wshadow -Wformat=2 -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I.. -o unit_test unit_test.c ../ota.c ../alarms.c ../web.c \
+            ../api.c ../pb.c ../sendspin/hash.c -lcurl -lpthread
+          ./unit_test
+
+      - name: Build & run ESPHome API fuzzer
+        working-directory: satellite/test
+        run: |
+          gcc -std=gnu11 -D_GNU_SOURCE -g -O1 \
+            -Wall -Wextra -Wshadow -Wformat=2 \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I.. -o fuzz fuzz.c ../api.c ../pb.c
+          ./fuzz 40000 1
+          ./fuzz 60000 2 deep
+
+      - name: Compile-check all satellite modules with strict warnings
+        working-directory: satellite
+        run: |
+          CFLAGS="-std=gnu11 -D_GNU_SOURCE -O2 -Wall -Wextra -Wshadow -Wformat=2 -Werror $(pkg-config --cflags dbus-1)"
+          for f in main.c api.c pb.c bus.c mic.c player.c volcurve.c ota.c alarms.c web.c \
+                   sendspin/sendspin.c sendspin/ws.c sendspin/noise.c sendspin/hash.c \
+                   sendspin/net.c sendspin/resample.c sendspin/compat.c sendspin/audio_pulse.c \
+                   third_party/monocypher.c; do
+            echo "Checking $f ..."
+            gcc $CFLAGS -c "$f" -o /tmp/check.o
+          done
+
+      - name: Validate shell scripts syntax
+        run: |
+          sh -n satellite/S60satellite
+          sh -n kit/one-step-install.sh
+          sh -n extras/S70airplay
+          sh -n extras/S75snapclient
+
+  arm-compile-check:
+    name: ARMv7 Soft-Float Cross-Compile Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ARMv7 soft-float toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi
+
+      - name: Cross-compile pure C modules for ARMv7 soft-float
+        working-directory: satellite
+        run: |
+          CFLAGS="-std=gnu11 -D_GNU_SOURCE -O2 -march=armv7-a -mfloat-abi=soft -Wall -Wextra -Wshadow -Wformat=2 -Werror"
+          for f in api.c pb.c mic.c volcurve.c alarms.c web.c \
+                   sendspin/ws.c sendspin/noise.c sendspin/hash.c sendspin/resample.c \
+                   sendspin/compat.c third_party/monocypher.c; do
+            echo "ARMv7 check: $f"
+            arm-linux-gnueabi-gcc $CFLAGS -c "$f" -o /tmp/arm_check.o
+          done
+
+  ota-release:
+    name: Build ARM Release & Publish OTA manifest.json
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ unit-and-fuzz-tests, arm-compile-check ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build Docker container & compile ARM echo-satellite
+        run: |
+          docker/build.sh make -C rootfs download extract br2echo/images/rootfs.tar merge
+          docker/build.sh make -C satellite
+
+      - name: Generate OTA manifest.json
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          BIN="satellite/echo-satellite"
+          SHA="$(sha256sum "$BIN" | awk '{print $1}')"
+          mkdir -p dist
+          cp "$BIN" "dist/echo-satellite-armv7"
+          cat > dist/manifest.json <<EOF
+          {
+            "version": "${VER}",
+            "url": "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/echo-satellite-armv7",
+            "sha256": "${SHA}",
+            "summary": "echoroot-doppler ${TAG} for Amazon Echo 1st Gen (SK705DI)",
+            "release_url": "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+          }
+          EOF
+          cat dist/manifest.json
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/echo-satellite-armv7
+            dist/manifest.json

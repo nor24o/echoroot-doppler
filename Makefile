@@ -48,10 +48,15 @@ rootfs/out/.stamp_post: u-boot/MISTO_INT/u-boot.bin voice/porcupine_demo_shm voi
 	cp -rf voice/porcupine/resources/keyword_files* rootfs/out/usr/share/porcupine/
 	cp -f voice/porcupine_demo_shm rootfs/out/usr/bin/
 	cp -f voice/porcupine_send_shm rootfs/out/usr/bin/
-	@echo "Installing the voice satellite"
+	@echo "Installing the voice satellite, conversion kit helper, and extras configs"
 	install -m 0755 satellite/echo-satellite rootfs/out/usr/bin/
 	install -m 0755 satellite/S60satellite rootfs/out/etc/init.d/
 	install -m 0644 satellite/echo-satellite.conf rootfs/out/etc/
+	install -m 0755 kit/one-step-install.sh rootfs/out/home/root/
+	install -m 0755 extras/S70airplay rootfs/out/etc/init.d/
+	install -m 0755 extras/S75snapclient rootfs/out/etc/init.d/
+	install -m 0644 extras/shairport-sync.conf rootfs/out/etc/
+	install -m 0644 extras/snapclient.conf rootfs/out/etc/
 	touch rootfs/out/.stamp_post
 
 sdcard/images/sdcard.img: u-boot/MISTO_SD/u-boot.bin rootfs/out/.stamp_post

@@ -1,17 +1,40 @@
-# echoroot
+# echoroot-doppler
 
-An Amazon Echo of the first generation (2016 or earlier) that runs without
-Amazon: a local voice satellite for [Home Assistant](https://www.home-assistant.io/).
+An Amazon Echo of the first generation (`SK705DI` / `doppler`, 2016 or earlier)
+that runs without Amazon: a local, self-upgradable voice satellite and multi-room
+audio speaker for [Home Assistant](https://www.home-assistant.io/).
 The wake word is recognised on the Echo, the LED ring behaves like the
 original, and speech goes to and from a Home Assistant on your own network.
 
-This repository continues the original echoroot project by André Hentschel,
-<https://gitlab.com/AndreRH/echoroot> (project page:
-<https://andrerh.gitlab.io/echoroot/>). The original built the hybrid system
-that this work stands on and described the wiring. Added since 2026: a
-reproducible build in Docker, the use of Amazon's own wake-word engine, the
-Home Assistant satellite, installation to internal storage, and the speech
-services on the Home Assistant side.
+This repository (`nor24o/echoroot-doppler`) builds on
+[`crimeofheart/echoroot2026`](https://github.com/crimeofheart/echoroot2026),
+[`pzbitskiy/echoroot2026`](https://github.com/pzbitskiy/echoroot2026), and
+André Hentschel's original [`echoroot`](https://gitlab.com/AndreRH/echoroot).
+
+### Added in `echoroot-doppler` (`v0.2.0`)
+- **Built-in Web UI (`http://<echo>.local:8080`)** — manage Wi-Fi, Home Assistant
+  allowlist IP, wake word, volume, hardware mic mute, Sendspin pairing, local
+  alarms, LED ring studio, room audio monitor, AirPlay/Snapcast, live logs, and
+  OTA updates from any browser with zero SSH required.
+- **OTA Self-Updates + Automatic Rollback** — native Home Assistant `Firmware`
+  `Update` entity + Web UI 1-click upgrade pulling `manifest.json` from GitHub
+  Releases, verifying SHA-256 and ARM32 ELF headers, backing up `.prev`, and
+  rolling back automatically in `S60satellite` after 3 failed trial starts.
+- **Standalone Local Alarms** — one-shot and recurring weekday alarms persisted
+  in `/etc/echo-satellite.alarms` (work offline even if Home Assistant is down).
+- **LED Ring Studio** — browse and live-preview all ~200 stock animations in
+  `/usr/local/etc/ledd` from the Web UI.
+- **Opt-In Room Audio Monitor** — live 16 kHz WAV stream over HTTP, off by
+  default, synced with a Home Assistant `Room monitor` switch and hard-gated off
+  whenever the hardware mic-mute button is active.
+- **AirPlay (`shairport-sync`) & Snapcast (`snapclient`) Multi-Room Extras** —
+  cross-compile recipes and init scripts in [extras/README.md](extras/README.md)
+  routing into PulseAudio `lab126-sink` so hardware echo cancellation keeps
+  working over music.
+- **Reusable Conversion Kit** — annotated 18-pad debug pinout photo, 1-bit &
+  4-bit wiring guide, parametric 3D-printable OpenSCAD pogo-pin jig
+  (`kit/pogo-jig.scad`), and safety-checked one-step eMMC installer
+  ([kit/README.md](kit/README.md)).
 
 ## AI disclaimer
 

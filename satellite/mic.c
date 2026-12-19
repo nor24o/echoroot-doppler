@@ -9,6 +9,7 @@
  *     gets -2 ("overwritten");
  *   - mode 0 opens for reading.
  */
+#include <pthread.h>
 #include "sat.h"
 
 extern void *ShmbufOpen(const char *name, int mode);
@@ -18,6 +19,8 @@ extern uint64_t ShmbufReadStart(void *h, int preroll_msgs);           /* reader 
 extern int ShmbufSetReaderSeqNum(void *h, uint64_t seq);
 
 static void *mic;
+static void *mon_mic;
+static pthread_mutex_t mon_lock = PTHREAD_MUTEX_INITIALIZER;
 static int gain_q8 = 256;   /* linear gain, 256 = unity */
 
 /* dB to a linear factor in 1/256 steps, without libm; -20..48 dB. */
@@ -90,6 +93,58 @@ int mic_read(int16_t *buf, int max_samples)
     if (gain_q8 != 256) {
         for (int i = 0; i < n; i++) {
             int v = (buf[i] * gain_q8) >> 8;
+            buf[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : (int16_t)v;
+        }
+    }
+    return n;
+}
+
+void mic_set_gain_db(int db)
+{
+    gain_q8 = gain_from_db(db);
+}
+
+int mic_monitor_start(void)
+{
+    pthread_mutex_lock(&mon_lock);
+    if (!mon_mic) {
+        mon_mic = ShmbufOpen(cfg.mic_shm, 0);
+        if (!mon_mic) {
+            pthread_mutex_unlock(&mon_lock);
+            loge("mic: monitor cannot open %s", cfg.mic_shm);
+            return -1;
+        }
+        if (ShmbufGetMsgSize(mon_mic) != 2) {
+            mon_mic = NULL;
+            pthread_mutex_unlock(&mon_lock);
+            return -1;
+        }
+    }
+    ShmbufReadStart(mon_mic, 0);
+    pthread_mutex_unlock(&mon_lock);
+    return 0;
+}
+
+int mic_monitor_read(int16_t *buf, int max_samples)
+{
+    pthread_mutex_lock(&mon_lock);
+    if (!mon_mic) {
+        pthread_mutex_unlock(&mon_lock);
+        return 0;
+    }
+    int n = ShmbufRead(mon_mic, buf, max_samples);
+    if (n == -2) {
+        ShmbufReadStart(mon_mic, 0);
+        pthread_mutex_unlock(&mon_lock);
+        return 0;
+    }
+    int g = gain_q8;
+    pthread_mutex_unlock(&mon_lock);
+    if (n <= 0)
+        return 0;
+    if (g != 256) {
+        for (int i = 0; i < n; i++) {
+            int v = (buf[i] * g) >> 8;
             buf[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : (int16_t)v;
         }
     }

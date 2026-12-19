@@ -1,0 +1,60 @@
+#!/bin/sh
+#
+# Optional AirPlay receiver (shairport-sync) routing into PulseAudio lab126-sink.
+# Disabled at boot unless /etc/airplay.enabled exists; toggle from Web UI (:8080).
+#
+BIN=/usr/bin/shairport-sync
+CONF=/etc/shairport-sync.conf
+PID=/var/run/shairport-sync.pid
+
+start() {
+    if [ ! -x "$BIN" ]; then
+        echo "shairport-sync not installed (build with: docker/build.sh make -C extras airplay)"
+        return 1
+    fi
+    if [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; then
+        echo "AirPlay already running"
+        return 0
+    fi
+    NAME="Echo"
+    [ -f /etc/echo-satellite.name ] && NAME="$(cat /etc/echo-satellite.name)"
+    printf "Starting AirPlay (%s): " "$NAME"
+    PULSE_SINK=lab126-sink "$BIN" -c "$CONF" -a "$NAME" -d -P "$PID"
+    echo "OK"
+}
+
+stop() {
+    printf "Stopping AirPlay: "
+    if [ -f "$PID" ]; then
+        kill "$(cat "$PID")" 2>/dev/null || true
+        rm -f "$PID"
+    fi
+    echo "OK"
+}
+
+case "$1" in
+    start)
+        [ -f /etc/airplay.enabled ] || exit 0
+        start
+        ;;
+    enable)
+        touch /etc/airplay.enabled
+        start
+        ;;
+    disable)
+        rm -f /etc/airplay.enabled
+        stop
+        ;;
+    stop)
+        stop
+        ;;
+    restart)
+        stop
+        sleep 1
+        [ -f /etc/airplay.enabled ] && start
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|enable|disable}"
+        exit 1
+        ;;
+esac

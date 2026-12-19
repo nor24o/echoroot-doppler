@@ -26,7 +26,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <pthread.h>
 #include "sat.h"
+#include "ota.h"
+#include "alarms.h"
+#include "web.h"
 #include "sendspin/net.h"
 
 #define EARCON "/usr/local/share/earcon/doppler/base/"
@@ -72,6 +76,17 @@ struct config cfg = {
     .sendspin_output_latency_ms = 0,
     .sendspin_unpaired = -1,
     .sendspin_codecs = "flac,opus,pcm",
+    .web_port = 8080,
+    .wpa_conf = "/etc/wpa_supplicant.conf",
+    .led_dir = "/usr/local/etc/ledd",
+    .led_monitor = "active_start",
+    .alarms_file = "/etc/echo-satellite.alarms",
+    .room_stream = 0,
+    .ota_manifest_url = "https://github.com/nor24o/echoroot-doppler/releases/latest/download/manifest.json",
+    .ota_check_hours = 12,
+    .ota_binary_path = "/usr/bin/echo-satellite",
+    .ota_trial_file = "/etc/echo-satellite.trial",
+    .ota_trial_commit_s = 120,
 };
 
 /* Amazon's wake-word models on the image; see ASRD.md. */
@@ -127,6 +142,12 @@ static uint64_t ring_until;
 static int asr_ready;
 static const struct wake_word *active_ww = &wake_words[0];
 static char led_current[48];
+static char led_preview[48];
+static char alarm_led_override[48];
+static char config_path_active[160] = "/etc/echo-satellite.conf";
+static int room_stream_on;
+static int room_listeners;
+static int want_reboot;
 static uint64_t t_wake, t_request;   /* latency bookkeeping */
 static volatile sig_atomic_t quit;
 static int btn_pending, btn_count;
@@ -137,6 +158,32 @@ extern const char *core_name;
 
 int log_level = LOG_INFO_;
 static int log_syslog;
+#define LOG_RING_LINES 128
+#define LOG_RING_WIDTH 192
+static pthread_mutex_t log_ring_lock = PTHREAD_MUTEX_INITIALIZER;
+static char log_ring[LOG_RING_LINES][LOG_RING_WIDTH];
+static int log_ring_head, log_ring_count;
+
+void sat_recent_logs(char *out, size_t cap)
+{
+    size_t pos = 0;
+    if (!out || cap == 0)
+        return;
+    out[0] = 0;
+    pthread_mutex_lock(&log_ring_lock);
+    int start = (log_ring_head - log_ring_count + LOG_RING_LINES) % LOG_RING_LINES;
+    for (int i = 0; i < log_ring_count; i++) {
+        const char *l = log_ring[(start + i) % LOG_RING_LINES];
+        size_t len = strlen(l);
+        if (pos + len + 2 >= cap)
+            break;
+        memcpy(out + pos, l, len);
+        pos += len;
+        out[pos++] = '\n';
+    }
+    pthread_mutex_unlock(&log_ring_lock);
+    out[pos] = 0;
+}
 
 void log_init(int use_syslog)
 {
@@ -149,27 +196,36 @@ void logmsg(int level, const char *fmt, ...)
 {
     static const int prio[] = { LOG_ERR, LOG_WARNING, LOG_INFO, LOG_DEBUG };
     static const char tag[] = "EWID";
+    char line[1400];
+    struct timespec ts;
     va_list ap;
 
     if (level > log_level)
         return;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int hdr_len = snprintf(line, sizeof(line), "%6ld.%03ld %c ", (long)ts.tv_sec, ts.tv_nsec / 1000000, tag[level]);
+    int n = hdr_len;
     va_start(ap, fmt);
+    n += vsnprintf(line + n, sizeof(line) - (size_t)n - 1, fmt, ap);
+    va_end(ap);
+    if (n > (int)sizeof(line) - 2)
+        n = sizeof(line) - 2;
+    line[n] = 0;
+
+    pthread_mutex_lock(&log_ring_lock);
+    strcopy(log_ring[log_ring_head], LOG_RING_WIDTH, line);
+    log_ring_head = (log_ring_head + 1) % LOG_RING_LINES;
+    if (log_ring_count < LOG_RING_LINES)
+        log_ring_count++;
+    pthread_mutex_unlock(&log_ring_lock);
+
     if (log_syslog) {
-        vsyslog(prio[level], fmt, ap);
+        syslog(prio[level], "%s", n >= hdr_len ? line + hdr_len : line);
     } else {
-        char line[1400];
-        struct timespec ts;
-        /* One write per line: the player thread logs too. */
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        int n = snprintf(line, sizeof(line), "%6ld.%03ld %c ", (long)ts.tv_sec, ts.tv_nsec / 1000000, tag[level]);
-        n += vsnprintf(line + n, sizeof(line) - (size_t)n - 1, fmt, ap);
-        if (n > (int)sizeof(line) - 2)
-            n = sizeof(line) - 2;
         line[n++] = '\n';
         if (write(2, line, (size_t)n) < 0) {
         }
     }
-    va_end(ap);
 }
 
 uint64_t now_ms(void)
@@ -211,6 +267,8 @@ static const struct {
     S(sound_wake), S(sound_done), S(sound_error), S(sound_timer), S(sound_mute), S(sound_unmute),
     I(sendspin), I(sendspin_port), S(sendspin_state_dir), I(sendspin_duck_gain_db),
     I(sendspin_output_latency_ms), I(sendspin_unpaired), S(sendspin_codecs),
+    I(web_port), S(web_token), S(wpa_conf), S(led_dir), S(led_monitor), S(alarms_file), I(room_stream),
+    S(ota_manifest_url), I(ota_check_hours), S(ota_binary_path), S(ota_trial_file), I(ota_trial_commit_s),
 };
 #undef S
 #undef I
@@ -319,6 +377,62 @@ static void config_finish(void)
         cfg.sendspin_unpaired = 1;
     if (!cfg.sendspin_codecs[0])
         strcopy(cfg.sendspin_codecs, sizeof(cfg.sendspin_codecs), "flac,opus,pcm");
+    if (cfg.web_port < 0 || cfg.web_port > 65535)
+        cfg.web_port = 8080;
+    if (cfg.ota_check_hours < 0)
+        cfg.ota_check_hours = 0;
+    if (cfg.ota_trial_commit_s < 10)
+        cfg.ota_trial_commit_s = 120;
+    room_stream_on = cfg.room_stream != 0;
+}
+
+static void config_persist_key(const char *key, const char *val)
+{
+    if (!config_path_active[0] || !key || !*key)
+        return;
+    char tmp[192];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", config_path_active);
+    FILE *in = fopen(config_path_active, "r");
+    FILE *out = fopen(tmp, "w");
+    if (!out) {
+        if (in) fclose(in);
+        logw("config: cannot write %s: %s", tmp, strerror(errno));
+        return;
+    }
+    size_t klen = strlen(key);
+    int replaced = 0;
+    if (in) {
+        char line[512];
+        while (fgets(line, sizeof(line), in)) {
+            char copy[512];
+            strcopy(copy, sizeof(copy), line);
+            char *s = trim(copy);
+            char *eq = strchr(s, '=');
+            if (*s && *s != '#' && eq) {
+                *eq = 0;
+                char *k = trim(s);
+                if (strlen(k) == klen && strcmp(k, key) == 0) {
+                    if (!replaced) {
+                        fprintf(out, "%s = %s\n", key, val);
+                        replaced = 1;
+                    }
+                    continue;
+                }
+            }
+            fputs(line, out);
+        }
+        fclose(in);
+    }
+    if (!replaced)
+        fprintf(out, "%s = %s\n", key, val);
+    fflush(out);
+    fsync(fileno(out));
+    fclose(out);
+    chmod(tmp, 0644);
+    if (rename(tmp, config_path_active) < 0) {
+        logw("config: rename failed: %s", strerror(errno));
+        unlink(tmp);
+    }
 }
 
 /* ---- automatically chosen name ------------------------------------------ */
@@ -602,7 +716,7 @@ static void auto_name_resolve(void)
  */
 static void mdns_publish(void)
 {
-    char want[2048], have[2048] = "", name[400] = "", mac[13] = "", sspin[600] = "";
+    char want[2560], have[2560] = "", name[400] = "", mac[13] = "", sspin[600] = "", webxml[256] = "";
     size_t n = 0;
     FILE *f;
 
@@ -623,6 +737,13 @@ static void mdns_publish(void)
             mac[n++] = (char)tolower((unsigned char)*p);
     if (cfg.sendspin)
         sendspin_mdns(cfg.sendspin_port, sspin, sizeof(sspin));
+    if (cfg.web_port > 0)
+        snprintf(webxml, sizeof(webxml),
+                 "  <service>\n"
+                 "    <type>_http._tcp</type>\n"
+                 "    <port>%d</port>\n"
+                 "    <txt-record>path=/</txt-record>\n"
+                 "  </service>\n", cfg.web_port);
     snprintf(want, sizeof(want),
              "<?xml version=\"1.0\" standalone='no'?>\n"
              "<!DOCTYPE service-group SYSTEM \"avahi-service.dtd\">\n"
@@ -637,9 +758,9 @@ static void mdns_publish(void)
              "    <txt-record>friendly_name=%s</txt-record>\n"
              "    <txt-record>network=wifi</txt-record>\n"
              "  </service>\n"
-             "%s"
+             "%s%s"
              "</service-group>\n",
-             cfg.name, cfg.port, mac, name, sspin);
+             cfg.name, cfg.port, mac, name, webxml, sspin);
     if ((f = fopen(cfg.mdns_file, "r"))) {
         n = fread(have, 1, sizeof(have) - 1, f);
         have[n] = 0;
@@ -713,7 +834,9 @@ static void led_update(void)
     const char *p;
 
     if (ringing) {
-        p = cfg.led_timer;
+        p = alarm_led_override[0] ? alarm_led_override : cfg.led_timer;
+    } else if (state == ST_IDLE && led_preview[0]) {
+        p = led_preview;
     } else {
         switch (state) {
         case ST_STARTING:  p = cfg.led_wake; break;
@@ -721,7 +844,14 @@ static void led_update(void)
         case ST_THINKING:  p = cfg.led_thinking; break;
         case ST_SPEAKING:  p = cfg.led_speaking; break;
         case ST_ERROR:     p = cfg.led_error; break;
-        default:           p = mic_muted ? cfg.led_muted : cfg.led_idle; break;
+        default:
+            if (mic_muted)
+                p = cfg.led_muted;
+            else if (room_listeners > 0 && cfg.led_monitor[0])
+                p = cfg.led_monitor;
+            else
+                p = cfg.led_idle;
+            break;
         }
     }
     if (!*p || !strcmp(p, led_current))
@@ -802,10 +932,32 @@ static void ring_stop(void)
 {
     if (!ringing)
         return;
+    alarm_led_override[0] = 0;
     if (play_kind == PK_RING)
         stop_playback();
     set_ringing(0);
     logi("timer: silenced");
+    led_update();
+}
+
+void sat_local_alarm_fired(const struct local_alarm *alarm)
+{
+    const char *item = (alarm && alarm->sound[0]) ? alarm->sound : cfg.sound_timer;
+    if (alarm && alarm->led[0])
+        strcopy(alarm_led_override, sizeof(alarm_led_override), alarm->led);
+    else
+        alarm_led_override[0] = 0;
+
+    logi("alarm: local alarm #%d (%02d:%02d \"%s\") firing",
+         alarm ? alarm->id : 0, alarm ? alarm->hour : 0, alarm ? alarm->minute : 0,
+         alarm ? alarm->label : "test");
+    ring_pending = 0;
+    sendspin_pause();
+    stop_playback();
+    set_ringing(1);
+    ring_until = now_ms() + (uint64_t)cfg.ring_seconds * 1000;
+    if (item[0])
+        play_start(PK_RING, &item, 1, 1);
     led_update();
 }
 
@@ -1333,6 +1485,25 @@ void sat_sendspin_unpaired(int on)
     sendspin_unpaired(on);
     api_sendspin_state();
 }
+void sat_update_command(int cmd)
+{
+    if (cmd == 1)
+        ota_install_async();
+    else if (cmd == 2)
+        ota_check_async();
+}
+int sat_room_stream_enabled(void) { return room_stream_on; }
+void sat_room_stream_command(int on)
+{
+    int v = on ? 1 : 0;
+    if (v == room_stream_on)
+        return;
+    room_stream_on = v;
+    cfg.room_stream = v;
+    logi("room monitor: %s", v ? "enabled" : "disabled");
+    api_room_stream_state();
+    led_update();
+}
 int sat_duck_active(void)
 {
     return state != ST_IDLE || ringing || (play_kind != PK_NONE && play_kind != PK_MEDIA);
@@ -1590,6 +1761,164 @@ static void probe_services(void)
     }
 }
 
+static int pid_alive(const char *pidfile)
+{
+    FILE *f = fopen(pidfile, "r");
+    if (!f)
+        return 0;
+    int pid = 0;
+    if (fscanf(f, "%d", &pid) != 1)
+        pid = 0;
+    fclose(f);
+    return pid > 1 && kill(pid, 0) == 0;
+}
+
+static void read_snapcast_host(char *out, size_t cap)
+{
+    out[0] = 0;
+    FILE *f = fopen("/etc/snapclient.conf", "r");
+    if (!f)
+        return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char *p = strstr(line, "SNAPCAST_HOST=");
+        if (!p)
+            continue;
+        p += 14;
+        if (*p == '"' || *p == '\'')
+            p++;
+        size_t n = 0;
+        while (*p && *p != '"' && *p != '\'' && *p != '\r' && *p != '\n' && n + 1 < cap)
+            out[n++] = *p++;
+        out[n] = 0;
+        break;
+    }
+    fclose(f);
+}
+
+static void publish_web_snapshot(void)
+{
+    struct web_snapshot s;
+    memset(&s, 0, sizeof(s));
+    strcopy(s.name, sizeof(s.name), cfg.name);
+    strcopy(s.friendly_name, sizeof(s.friendly_name), cfg.friendly_name);
+    strcopy(s.mac, sizeof(s.mac), cfg.mac);
+    strcopy(s.version, sizeof(s.version), SAT_VERSION);
+    strcopy(s.state, sizeof(s.state), state_names[state]);
+    strcopy(s.wake_word, sizeof(s.wake_word), active_ww->id);
+    strcopy(s.led_current, sizeof(s.led_current), led_current);
+    strcopy(s.allow, sizeof(s.allow), cfg.allow);
+    if (cfg.sendspin)
+        sendspin_pairing_token(s.sendspin_token, sizeof(s.sendspin_token));
+    s.volume = sat_volume_get();
+    s.speaker_muted = atomic_load(&audio_muted);
+    s.mic_muted = mic_muted;
+    s.ringing = ringing;
+    s.ha_connected = api_voice_client();
+    s.bt_discoverable = bt_discoverable;
+    s.sendspin_enabled = cfg.sendspin;
+    s.sendspin_unpaired = cfg.sendspin && sendspin_unpaired(-1);
+    s.sendspin_linked = cfg.sendspin && sendspin_linked();
+    s.mic_gain_db = cfg.mic_gain_db;
+    s.even_volume = cfg.even_volume;
+    s.room_stream_enabled = room_stream_on;
+    s.room_listeners = room_listeners;
+    s.airplay_running = pid_alive("/var/run/shairport-sync.pid");
+    s.snapcast_running = pid_alive("/var/run/snapclient.pid");
+    read_snapcast_host(s.snapcast_host, sizeof(s.snapcast_host));
+    web_update_snapshot(&s);
+}
+
+static void handle_web_cmd(const struct web_cmd *c)
+{
+    switch (c->type) {
+    case WCMD_SET_VOLUME:
+        set_volume(c->ival);
+        break;
+    case WCMD_SET_SPEAKER_MUTE:
+        bus_set_int(SVC_AUDIOD, "Mute", c->ival ? 1 : 0);
+        break;
+    case WCMD_SET_MIC_MUTE:
+        sat_mute_command(c->ival ? 1 : 0);
+        break;
+    case WCMD_SET_WAKE_WORD:
+        sat_set_wake_word(c->sval);
+        break;
+    case WCMD_STOP_RINGING:
+        sat_stop_ringing();
+        break;
+    case WCMD_TEST_ALARM: {
+        struct local_alarm dummy;
+        memset(&dummy, 0, sizeof(dummy));
+        strcopy(dummy.label, sizeof(dummy.label), "Test");
+        sat_local_alarm_fired(&dummy);
+        break;
+    }
+    case WCMD_BT_PAIRING:
+        sat_bluetooth_pairing();
+        break;
+    case WCMD_BT_DISCOVERABLE:
+        sat_bluetooth_set_discoverable(c->ival);
+        break;
+    case WCMD_SENDSPIN_UNPAIRED:
+        sat_sendspin_unpaired(c->ival);
+        break;
+    case WCMD_LED_PREVIEW:
+        strcopy(led_preview, sizeof(led_preview), c->sval);
+        led_update();
+        break;
+    case WCMD_SET_ROOM_STREAM:
+        sat_room_stream_command(c->ival);
+        config_persist_key("room_stream", c->ival ? "1" : "0");
+        break;
+    case WCMD_ROOM_LISTENER:
+        room_listeners = c->ival;
+        led_update();
+        break;
+    case WCMD_OTA_CHECK:
+        ota_check_async();
+        break;
+    case WCMD_OTA_INSTALL:
+        ota_install_async();
+        break;
+    case WCMD_RESTART:
+        logi("web: restart requested");
+        quit = 1;
+        break;
+    case WCMD_REBOOT:
+        logi("web: system reboot requested");
+        want_reboot = 1;
+        quit = 1;
+        break;
+    case WCMD_APPLY_CONFIG:
+        if (!strcmp(c->sval, "allow")) {
+            strcopy(cfg.allow, sizeof(cfg.allow), c->sval2);
+            config_persist_key("allow", cfg.allow);
+        } else if (!strcmp(c->sval, "friendly_name")) {
+            strcopy(cfg.friendly_name, sizeof(cfg.friendly_name), c->sval2);
+            cfg.friendly_name_explicit = 1;
+            config_persist_key("friendly_name", cfg.friendly_name);
+            mdns_publish();
+        } else if (!strcmp(c->sval, "mic_gain_db")) {
+            int g = atoi(c->sval2);
+            if (g < -20) g = -20;
+            if (g > 48) g = 48;
+            cfg.mic_gain_db = g;
+            mic_set_gain_db(g);
+            char num[16];
+            snprintf(num, sizeof(num), "%d", g);
+            config_persist_key("mic_gain_db", num);
+        } else if (!strcmp(c->sval, "even_volume")) {
+            cfg.even_volume = atoi(c->sval2) ? 1 : 0;
+            config_persist_key("even_volume", cfg.even_volume ? "1" : "0");
+        }
+        break;
+    default:
+        break;
+    }
+    publish_web_snapshot();
+}
+
 static void usage(const char *argv0)
 {
     fprintf(stderr,
@@ -1606,7 +1935,7 @@ int main(int argc, char **argv)
     const char *conf = "/etc/echo-satellite.conf";
     char *overrides[32];
     int n_over = 0, use_syslog = 0, conf_given = 0, opt, v;
-    struct pollfd fds[16];
+    struct pollfd fds[20];
     uint64_t next_house = 0, next_probe = 0;
 
     while ((opt = getopt(argc, argv, "c:o:vsh")) != -1) {
@@ -1618,6 +1947,7 @@ int main(int argc, char **argv)
         default: usage(argv[0]); return opt == 'h' ? 0 : 2;
         }
     }
+    strcopy(config_path_active, sizeof(config_path_active), conf);
     log_init(use_syslog);
     if (config_load(conf, conf_given) < 0)
         return 2;
@@ -1627,6 +1957,8 @@ int main(int argc, char **argv)
     config_finish();
     auto_name_resolve();
     state_load();
+    ota_init();
+    alarms_init(cfg.alarms_file);
     logi("echo-satellite " SAT_VERSION ", wake word \"%s\"", active_ww->phrase);
 
     signal(SIGPIPE, SIG_IGN);
@@ -1658,6 +1990,7 @@ int main(int argc, char **argv)
         loge("cannot start the playback thread");
         return 1;
     }
+    int web_fd = web_init();
     if (cfg.sendspin && sendspin_start(cfg.sendspin_port) < 0)
         logw("sendspin: cannot start listener on %d", cfg.sendspin_port);
     mic_open();   /* retried on the first request if the buffer is not there yet */
@@ -1665,10 +1998,11 @@ int main(int argc, char **argv)
     if (bus_get_int(SVC_BUTTOND, "muteState", &v) == 0)
         mic_muted = v == BTN_MUTE_ON;
     led_update();
+    publish_web_snapshot();
 
     while (!quit) {
         int n_api = api_poll_prepare(fds, 14), n = n_api, timeout = 1000;
-        int bus = n, player;
+        int bus = n, player, web_idx = -1;
         uint64_t now = now_ms();
 
         fds[n].fd = bus_fd();
@@ -1678,6 +2012,12 @@ int main(int argc, char **argv)
         fds[n].fd = player_fd;
         fds[n].events = POLLIN;
         fds[n++].revents = 0;
+        if (web_fd >= 0) {
+            web_idx = n;
+            fds[n].fd = web_fd;
+            fds[n].events = POLLIN;
+            fds[n++].revents = 0;
+        }
 
         if (state == ST_LISTENING)
             timeout = 32;   /* 512 samples, the chunk size ESPHome devices use */
@@ -1708,6 +2048,11 @@ int main(int argc, char **argv)
             int what, status;
             while (player_next_event(&job, &what, &status))
                 player_event(job, what, status);
+        }
+        if (web_idx >= 0 && fds[web_idx].revents) {
+            struct web_cmd wc;
+            while (web_next_cmd(&wc))
+                handle_web_cmd(&wc);
         }
         if (state == ST_LISTENING)
             pump_microphone();
@@ -1757,9 +2102,20 @@ int main(int argc, char **argv)
             mute_want = -1;
             api_mute_state();   /* the switch in Home Assistant goes back */
         }
+        if (ota_poll_dirty()) {
+            api_update_state();
+            publish_web_snapshot();
+        }
+        if (ota_restart_wanted()) {
+            logi("ota: exiting for supervised restart into upgraded binary");
+            break;
+        }
         if (now >= next_house) {
             next_house = now + 1000;
             api_housekeeping();
+            ota_tick(now);
+            alarms_tick();
+            publish_web_snapshot();
         }
         if (model_check_at && now >= model_check_at && state == ST_IDLE)
             model_check();
@@ -1770,12 +2126,21 @@ int main(int argc, char **argv)
     }
 
     /* Leave the device quiet and dark. */
+    web_stop();
     if (vol_save_seen || atomic_load(&vol_dirty))
         state_save();
     player_stop();
     strcopy(led_current, sizeof(led_current), "");
     if (cfg.led_idle[0])
         bus_set_str(SVC_LEDD, "Pattern", cfg.led_idle);
+    if (want_reboot) {
+        logi("rebooting system");
+        sync();
+        if (system("/sbin/reboot") != 0)
+            logw("reboot command failed");
+    }
     logi("exiting");
+    if (ota_restart_wanted())
+        return 42;
     return quit ? 0 : 1;
 }
