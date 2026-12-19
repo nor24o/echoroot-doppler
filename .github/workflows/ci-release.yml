@@ -82,7 +82,7 @@ jobs:
       - name: Install ARMv7 soft-float toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi libc6-dev-armel-cross
 
       - name: Cross-compile pure C modules for ARMv7 soft-float
         working-directory: satellite
@@ -114,6 +114,7 @@ jobs:
           submodules: recursive
 
       - name: Cache Buildroot & Amazon downloads (speeds up future rebuilds)
+        id: br-cache
         uses: actions/cache@v4
         with:
           path: |
@@ -131,7 +132,10 @@ jobs:
 
       - name: Build Ubuntu 18.04 Docker builder & run full echoroot build
         run: |
-          docker/build.sh make -C rootfs/br2echo olddefconfig
+          if [ -f rootfs/br2echo/images/rootfs.tar ] && [ -d rootfs/br2echo/host/usr/bin ]; then
+            touch rootfs/br2echo/images/rootfs.tar
+          fi
+          docker build -t echoroot-build --build-arg UID="$(id -u)" --build-arg GID="$(id -g)" docker
           docker/build.sh make
 
       - name: Optionally build AirPlay (shairport-sync) extra
@@ -143,7 +147,7 @@ jobs:
       - name: Build 1-bit SD bootloader & patched slow-SD kernel
         run: |
           git -C u-boot apply ../mmc/u-boot-sd-1bit.patch
-          docker/build.sh sh -c 'make -C u-boot O=MISTO_SD1BIT misto_sd1bit_defconfig && make -C u-boot O=MISTO_SD1BIT -j"$(nproc)"'
+          docker/build.sh sh -c 'make -C u-boot O=MISTO_SD1BIT misto_sd1bit_defconfig && make -C u-boot O=MISTO_SD1BIT'
           python3 mmc/slow-sd-kernel.py rootfs/out/boot/uImage sdcard/images
 
       - name: Package 4-bit and pre-patched 1-bit SD images + OTA binary
@@ -154,6 +158,8 @@ jobs:
 
           # Patch dist/sdcard-1bit.img in-place (p1 u-boot.bin + p2 /boot/uImage)
           LOOP=$(sudo losetup -fP --show dist/sdcard-1bit.img)
+          sudo partprobe "$LOOP" || true
+          sleep 1
           mkdir -p /tmp/p1 /tmp/p2
           sudo mount "${LOOP}p1" /tmp/p1
           sudo cp -f u-boot/MISTO_SD1BIT/u-boot.bin /tmp/p1/u-boot.bin
@@ -213,7 +219,10 @@ jobs:
       - name: Build ARM echo-satellite binary
         run: |
           make -C rootfs -j8 download
-          docker/build.sh make -C rootfs/br2echo olddefconfig
+          if [ -f rootfs/br2echo/images/rootfs.tar ] && [ -d rootfs/br2echo/host/usr/bin ]; then
+            touch rootfs/br2echo/images/rootfs.tar
+          fi
+          docker build -t echoroot-build --build-arg UID="$(id -u)" --build-arg GID="$(id -g)" docker
           docker/build.sh make -C rootfs merge
           docker/build.sh make -C satellite
 

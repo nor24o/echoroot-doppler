@@ -81,7 +81,7 @@ struct config {
 
     /* Built-in Web UI, OTA self-updater, local alarms, LED studio, room monitor */
     int web_port;                /* HTTP port for built-in Web UI (0 disables) */
-    char web_token[96];          /* optional bearer/query token for /api/* */
+    char web_token[96];          /* optional bearer/query token for API endpoints */
     char wpa_conf[128];          /* wpa_supplicant.conf path managed by Web UI */
     char led_dir[128];           /* directory of stock .animation files */
     char led_monitor[48];        /* LED pattern while room audio monitor streams */

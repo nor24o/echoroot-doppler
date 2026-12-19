@@ -384,7 +384,7 @@ static void test_web_ui(void)
     assert(web_form_get("a=1&ssid=My+WiFi&psk=abc%2B123", "psk", dst, sizeof(dst)) == 0);
     assert(!strcmp(dst, "abc+123"));
 
-    assert(web_valid_host_token("192.168.100.18, 10.0.0.2") == 1);
+    assert(web_valid_host_token("192.168.1.50, 10.0.0.2") == 1);
     assert(web_valid_host_token("192.168.1.1; rm -rf /") == 0);
     assert(web_valid_pattern_name("alexa_thinking") == 1);
     assert(web_valid_pattern_name("../etc/passwd") == 0);

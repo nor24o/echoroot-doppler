@@ -45,7 +45,8 @@ RUN apt-get update && \
 # creates the filesystem under fakeroot.
 ARG UID=1000
 ARG GID=1000
-RUN groupadd -g ${GID} build && useradd -m -u ${UID} -g ${GID} build
+RUN (getent group ${GID} >/dev/null || groupadd -g ${GID} build) && \
+    useradd -m -u ${UID} -g ${GID} build
 USER build
 
 # u-boot/Makefile has "CROSS_COMPILE ?=" and appends "gcc-7" itself.

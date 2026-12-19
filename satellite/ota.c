@@ -484,7 +484,7 @@ static void *install_thread(void *arg)
 
     FILE *fp = fopen(new_path, "wb");
     if (!fp) {
-        snprintf(err, sizeof(err), "cannot open %s: %s", new_path, strerror(errno));
+        snprintf(err, sizeof(err), "cannot open %.80s: %.80s", new_path, strerror(errno));
         goto fail;
     }
 
@@ -520,7 +520,7 @@ static void *install_thread(void *arg)
         if (dl.overflow)
             strcopy(err, sizeof(err), "binary exceeds size limit");
         else if (rc != CURLE_OK)
-            snprintf(err, sizeof(err), "download failed: %s", curl_easy_strerror(rc));
+            snprintf(err, sizeof(err), "download failed: %.150s", curl_easy_strerror(rc));
         else
             snprintf(err, sizeof(err), "download HTTP %ld (%zu bytes)", code, dl.bytes);
         goto fail;
@@ -555,7 +555,7 @@ static void *install_thread(void *arg)
     if (access(cfg.ota_binary_path, F_OK) == 0) {
         if (copy_file(cfg.ota_binary_path, prev_path, 0755) < 0) {
             unlink(new_path);
-            snprintf(err, sizeof(err), "backup to %s failed: %s", prev_path, strerror(errno));
+            snprintf(err, sizeof(err), "backup to %.80s failed: %.70s", prev_path, strerror(errno));
             goto fail;
         }
     }
@@ -575,7 +575,7 @@ static void *install_thread(void *arg)
         unlink(new_path);
         if (cfg.ota_trial_file[0])
             unlink(cfg.ota_trial_file);
-        snprintf(err, sizeof(err), "atomic install failed: %s", strerror(errno));
+        snprintf(err, sizeof(err), "atomic install failed: %.150s", strerror(errno));
         goto fail;
     }
     sync();
