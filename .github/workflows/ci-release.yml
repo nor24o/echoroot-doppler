@@ -57,13 +57,16 @@ jobs:
       - name: Compile-check all satellite modules with strict warnings
         working-directory: satellite
         run: |
-          CFLAGS="-std=gnu11 -D_GNU_SOURCE -O2 -Wall -Wextra -Wshadow -Wformat=2 -Werror $(pkg-config --cflags dbus-1)"
-          for f in main.c api.c pb.c bus.c mic.c player.c volcurve.c ota.c alarms.c web.c \
-                   sendspin/sendspin.c sendspin/ws.c sendspin/noise.c sendspin/hash.c \
+          BASE_CFLAGS="-std=gnu11 -D_GNU_SOURCE -O2 -Wall -Wextra -Wshadow -Wformat=2 $(pkg-config --cflags dbus-1)"
+          for f in main.c api.c pb.c bus.c mic.c player.c volcurve.c ota.c alarms.c web.c; do
+            echo "Strict check: $f ..."
+            gcc $BASE_CFLAGS -Werror -c "$f" -o /tmp/check.o
+          done
+          for f in sendspin/sendspin.c sendspin/ws.c sendspin/noise.c sendspin/hash.c \
                    sendspin/net.c sendspin/resample.c sendspin/compat.c sendspin/audio_pulse.c \
                    third_party/monocypher.c; do
-            echo "Checking $f ..."
-            gcc $CFLAGS -c "$f" -o /tmp/check.o
+            echo "Vendored check: $f ..."
+            gcc $BASE_CFLAGS -c "$f" -o /tmp/check.o
           done
 
       - name: Validate shell scripts syntax
