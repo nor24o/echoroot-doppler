@@ -135,6 +135,7 @@ jobs:
 
       - name: Build Ubuntu 18.04 Docker builder & run full echoroot build
         run: |
+          rm -f rootfs/dl/*.ipk.done
           if [ -f rootfs/br2echo/images/rootfs.tar ] && [ -d rootfs/br2echo/host/usr/bin ]; then
             touch rootfs/br2echo/images/rootfs.tar
           fi
@@ -221,6 +222,7 @@ jobs:
 
       - name: Build ARM echo-satellite binary
         run: |
+          rm -f rootfs/dl/*.ipk.done
           make -C rootfs -j8 download
           if [ -f rootfs/br2echo/images/rootfs.tar ] && [ -d rootfs/br2echo/host/usr/bin ]; then
             touch rootfs/br2echo/images/rootfs.tar
