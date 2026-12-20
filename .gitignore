@@ -24,5 +24,9 @@
 /satellite/test/out/
 /satellite/test/fixtures/
 /satellite/test/fuzz
+/satellite/test/unit_test
 /satellite/tools/sndctl
+/dist/
+/extras/build/
+/u-boot/MISTO_*
 
