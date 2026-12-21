@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAT_VERSION "0.3.2"
+#define SAT_VERSION "0.4.0"
 #define ESPHOME_VERSION "2026.11.0"   /* release line of the api.proto we follow */
 
 /* ---- util.c ----------------------------------------------------------- */
@@ -98,6 +98,11 @@ struct config {
     char ota_binary_path[160];   /* path to installed echo-satellite binary */
     char ota_trial_file[160];    /* trial rollback marker shared with S60satellite */
     int ota_trial_commit_s;      /* healthy uptime seconds before committing trial */
+
+    /* Captive portal Wi-Fi fallback & Home Assistant BLE Proxy (v0.4.0) */
+    int captive_portal;          /* 1 = start Echo-Setup-XXXX AP if Wi-Fi offline */
+    int captive_portal_timeout_s;/* seconds without IPv4 before starting AP (default 90) */
+    int ble_proxy;               /* 1 = expose ESPHome BLE advertisement proxy on hci0 */
 };
 extern struct config cfg;
 
@@ -112,6 +117,7 @@ void pb_free(struct pbuf *b);
 void pb_raw(struct pbuf *b, const void *data, size_t len);
 void pb_varint(struct pbuf *b, uint64_t v);
 void pb_uint(struct pbuf *b, int field, uint64_t v);         /* omitted if 0 */
+void pb_sint32(struct pbuf *b, int field, int32_t v);        /* ZigZag varint, omitted if 0 */
 void pb_str(struct pbuf *b, int field, const char *s);       /* omitted if empty */
 void pb_bytes(struct pbuf *b, int field, const void *d, size_t len);
 void pb_fixed32(struct pbuf *b, int field, uint32_t v);      /* always written */
@@ -193,6 +199,9 @@ void api_update_state(void);     /* ... and the OTA firmware Update entity */
 void api_room_stream_state(void);/* ... and the opt-in Room monitor switch */
 void api_light_state(void);      /* ... and the RGB LED Ring light entity */
 void api_config_states(void);    /* ... and config numbers/selects/switches */
+struct ble_adv;
+void api_ble_advertisements(const struct ble_adv *advs, int n);
+void api_ble_scanner_state(void);
 
 /* ---- main.c: callbacks into the state machine -------------------------- */
 
@@ -240,6 +249,13 @@ void sat_set_led_idle(const char *pat);
 void sat_test_chime(void);
 void sat_request_restart(void);
 void sat_request_reboot(void);
+void sat_ble_subscribe(int subscribed);
+void sat_ble_set_mode(int mode);
+void sat_ble_set_enabled(int on);
+int  sat_ble_enabled(void);
+int  sat_ble_state(void);
+int  sat_ble_mode(void);
+const char *sat_ble_mac(void);
 const char *sat_config_path(void);
 
 struct local_alarm;

@@ -11,12 +11,24 @@ This repository (`nor24o/echoroot-doppler`) builds on
 [`pzbitskiy/echoroot2026`](https://github.com/pzbitskiy/echoroot2026), and
 André Hentschel's original [`echoroot`](https://gitlab.com/AndreRH/echoroot).
 
-### Added in `echoroot-doppler` (`v0.2.0` – `v0.3.1`)
-- **Direct LP5523 Hardware LED Ring Engine (`v0.3.0`)** — hardware `0–100%`
-  global brightness via LP5523 `led_current` (persists across `ledd`
-  animations), direct 24-bit solid RGB (`all_leds`), Night Mode (all ring LEDs
-  off), per-state animation overrides, and an RGB + brightness + effects
-  `LED Ring` `light` entity in Home Assistant.
+### Added in `echoroot-doppler` (`v0.2.0` – `v0.4.0`)
+- **Wi-Fi Fallback Captive Portal (`v0.4.0`)** — if `wlan0` loses Wi-Fi for
+  90 seconds (or on **5× rapid Action button press** / Web UI), the Echo opens
+  an `Echo-Setup-XXXX` hotspot (`192.168.4.1`) using its built-in
+  `wpa_supplicant` AP mode, `dnsmasq`, and `iptables` port `80 → 8080` redirect
+  with automatic phone/OS captive portal detection, cached Wi-Fi scan results,
+  and 10-minute auto-retry back to saved Wi-Fi.
+- **Home Assistant Bluetooth LE Proxy (`v0.4.0`)** — raw Linux HCI BLE
+  advertisement scanner on `hci0` (50% duty cycle for A2DP coexistence)
+  exposing `BluetoothLERawAdvertisementsResponse` (`PASSIVE_SCAN`,
+  `RAW_ADVERTISEMENTS`, `FEATURE_STATE_AND_MODE`), passive/active mode
+  switching, and a `Bluetooth proxy` HA switch + Web UI packet counter.
+- **Direct LP5523 Hardware LED Ring Engine (`v0.3.0` – `v0.3.2`)** — hardware
+  `0–100%` global brightness via LP5523 `led_current` (persists across `ledd`
+  animations), direct 24-bit solid RGB (`all_leds` with LP5523 engine stop +
+  staggered settle + 1 Hz keepalive), Night Mode (all ring LEDs off), per-state
+  animation overrides, and an RGB + brightness + effects `LED Ring` `light`
+  entity in Home Assistant.
 - **Expanded Home Assistant Integration (`v0.3.0` – `v0.3.1`, 26–28 entities)**
   — native `LED Ring` light, `Night mode`, `LED brightness`, `Microphone gain`,
   `Voice ducking`, `Even volume`, `Wake chime`, `Wake word`, `Idle LED pattern`,

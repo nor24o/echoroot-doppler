@@ -59,6 +59,17 @@ void pb_uint(struct pbuf *b, int field, uint64_t v)
     pb_varint(b, v);
 }
 
+void pb_sint32(struct pbuf *b, int field, int32_t v)
+{
+    if (!v)
+        return;
+    /* ZigZag encoding without signed left-shift UB */
+    uint32_t uv = (uint32_t)v;
+    uint32_t zz = (uv << 1) ^ (v < 0 ? 0xffffffffu : 0u);
+    pb_key(b, field, 0);
+    pb_varint(b, (uint64_t)zz);
+}
+
 void pb_bytes(struct pbuf *b, int field, const void *d, size_t len)
 {
     pb_key(b, field, 2);

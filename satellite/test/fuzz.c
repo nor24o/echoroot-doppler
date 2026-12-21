@@ -61,6 +61,13 @@ void sat_set_led_idle(const char *pat) { calls += strlen(pat); api_config_states
 void sat_test_chime(void) { calls++; }
 void sat_request_restart(void) { calls++; }
 void sat_request_reboot(void) { calls++; }
+void sat_ble_subscribe(int s) { calls += (unsigned long)(s != 0); }
+void sat_ble_set_mode(int m) { calls += (unsigned long)(m & 3); api_ble_scanner_state(); }
+void sat_ble_set_enabled(int on) { calls += (unsigned long)(on != 0); api_config_states(); }
+int  sat_ble_enabled(void) { return 1; }
+int  sat_ble_state(void) { return 2; }
+int  sat_ble_mode(void) { return 0; }
+const char *sat_ble_mac(void) { return "02:00:00:00:00:02"; }
 const char *sat_config_path(void) { return "/tmp/fuzz.conf"; }
 void sendspin_pairing_token(char *out, size_t cap) { strcopy(out, cap, "tok"); }
 int sendspin_unpaired(int set) { (void)set; return 0; }
@@ -86,7 +93,7 @@ static size_t varint(uint8_t *p, uint64_t v) { size_t n = 0; do { p[n] = v & 0x7
 
 int main(int argc, char **argv)
 {
-    static const int types[] = { 1, 3, 5, 6, 7, 8, 9, 11, 20, 28, 32, 33, 51, 54, 62, 65, 89, 91, 92, 106, 115, 118, 119, 121, 123, 200 };
+    static const int types[] = { 1, 3, 5, 6, 7, 8, 9, 11, 20, 28, 32, 33, 51, 54, 62, 65, 66, 87, 89, 91, 92, 106, 115, 118, 119, 121, 123, 127, 200 };
     unsigned iters = argc > 1 ? atoi(argv[1]) : 20000;
     uint8_t buf[70000], sink[65536];
     srand(argc > 2 ? atoi(argv[2]) : 1);

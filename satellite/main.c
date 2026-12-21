@@ -31,6 +31,8 @@
 #include "ota.h"
 #include "alarms.h"
 #include "web.h"
+#include "portal.h"
+#include "ble_proxy.h"
 #include "sendspin/net.h"
 
 #define EARCON "/usr/local/share/earcon/doppler/base/"
@@ -94,6 +96,9 @@ struct config cfg = {
     .ota_binary_path = "/usr/bin/echo-satellite",
     .ota_trial_file = "/etc/echo-satellite.trial",
     .ota_trial_commit_s = 120,
+    .captive_portal = 1,
+    .captive_portal_timeout_s = 90,
+    .ble_proxy = 1,
 };
 
 /* Amazon's wake-word models on the image; see ASRD.md. */
@@ -283,6 +288,7 @@ static const struct {
     I(sendspin_output_latency_ms), I(sendspin_unpaired), S(sendspin_codecs),
     I(web_port), S(web_token), S(wpa_conf), S(led_dir), S(led_monitor), S(alarms_file), I(room_stream),
     S(ota_manifest_url), I(ota_check_hours), S(ota_binary_path), S(ota_trial_file), I(ota_trial_commit_s),
+    I(captive_portal), I(captive_portal_timeout_s), I(ble_proxy),
 };
 #undef S
 #undef I
@@ -914,6 +920,8 @@ static void led_update(void)
 
     if (ringing) {
         p = alarm_led_override[0] ? alarm_led_override : cfg.led_timer;
+    } else if (portal_active()) {
+        p = "setup";
     } else if (cfg.led_night_mode) {
         p = "off";
     } else if (state != ST_IDLE) {
@@ -1823,6 +1831,32 @@ void sat_request_reboot(void)
     quit = 1;
 }
 
+void sat_ble_subscribe(int subscribed)
+{
+    ble_proxy_set_subscribed(subscribed);
+    publish_web_snapshot();
+}
+
+void sat_ble_set_mode(int mode)
+{
+    ble_proxy_set_mode(mode);
+    publish_web_snapshot();
+}
+
+void sat_ble_set_enabled(int on)
+{
+    cfg.ble_proxy = on ? 1 : 0;
+    ble_proxy_set_enabled(cfg.ble_proxy);
+    api_config_states();
+    publish_web_snapshot();
+    config_persist_key("ble_proxy", cfg.ble_proxy ? "1" : "0");
+}
+
+int sat_ble_enabled(void) { return cfg.ble_proxy ? 1 : 0; }
+int sat_ble_state(void) { return ble_proxy_state(); }
+int sat_ble_mode(void) { return ble_proxy_mode(); }
+const char *sat_ble_mac(void) { return ble_proxy_mac(); }
+
 const char *sat_config_path(void) { return config_path_active; }
 int sat_duck_active(void)
 {
@@ -2187,6 +2221,15 @@ static void publish_web_snapshot(void)
     if (gmtime_r(&now_t, &tm_buf))
         strftime(s.sys_time, sizeof(s.sys_time), "%Y-%m-%d %H:%M:%S UTC", &tm_buf);
     s.uptime_s = (long)((now_ms() - start_mono_ms) / 1000ULL);
+    s.captive_portal = cfg.captive_portal;
+    s.captive_portal_timeout_s = cfg.captive_portal_timeout_s;
+    s.portal_active = portal_active();
+    strcopy(s.portal_ssid, sizeof(s.portal_ssid), portal_ssid());
+    s.ble_proxy_enabled = cfg.ble_proxy;
+    s.ble_proxy_state = ble_proxy_state();
+    s.ble_proxy_mode = ble_proxy_mode();
+    s.ble_proxy_advs = ble_proxy_adv_count();
+    strcopy(s.ble_proxy_mac, sizeof(s.ble_proxy_mac), ble_proxy_mac());
     web_update_snapshot(&s);
 }
 
@@ -2267,6 +2310,23 @@ static void handle_web_cmd(const struct web_cmd *c)
         break;
     case WCMD_REBOOT:
         sat_request_reboot();
+        break;
+    case WCMD_PORTAL_START:
+        if (portal_start(1) == 0)
+            led_update();
+        break;
+    case WCMD_PORTAL_STOP:
+        portal_stop(1);
+        led_update();
+        break;
+    case WCMD_WIFI_SAVED:
+        portal_wifi_saved();
+        break;
+    case WCMD_SET_BLE_PROXY:
+        sat_ble_set_enabled(c->ival);
+        break;
+    case WCMD_SET_BLE_MODE:
+        sat_ble_set_mode(c->ival);
         break;
     case WCMD_APPLY_CONFIG: {
         const char *k = c->sval, *val = c->sval2;
@@ -2383,6 +2443,18 @@ static void handle_web_cmd(const struct web_cmd *c)
             strcopy(cfg.sound_mute, sizeof(cfg.sound_mute), val); config_persist_key(k, cfg.sound_mute);
         } else if (!strcmp(k, "sound_unmute")) {
             strcopy(cfg.sound_unmute, sizeof(cfg.sound_unmute), val); config_persist_key(k, cfg.sound_unmute);
+        } else if (!strcmp(k, "captive_portal")) {
+            cfg.captive_portal = atoi(val) ? 1 : 0;
+            config_persist_key(k, cfg.captive_portal ? "1" : "0");
+        } else if (!strcmp(k, "captive_portal_timeout_s")) {
+            int tv = atoi(val);
+            if (tv < 15) tv = 15;
+            if (tv > 600) tv = 600;
+            cfg.captive_portal_timeout_s = tv;
+            char nb[16]; snprintf(nb, sizeof(nb), "%d", tv);
+            config_persist_key(k, nb);
+        } else if (!strcmp(k, "ble_proxy")) {
+            sat_ble_set_enabled(atoi(val));
         }
         break;
     }
@@ -2432,6 +2504,8 @@ int main(int argc, char **argv)
     state_load();
     ota_init();
     alarms_init(cfg.alarms_file);
+    portal_init();
+    ble_proxy_init();
     logi("echo-satellite " SAT_VERSION ", wake word \"%s\"", active_ww->phrase);
 
     signal(SIGPIPE, SIG_IGN);
@@ -2479,7 +2553,7 @@ int main(int argc, char **argv)
 
     while (!quit) {
         int n_api = api_poll_prepare(fds, 14), n = n_api, timeout = 1000;
-        int bus = n, player, web_idx = -1;
+        int bus = n, player, web_idx = -1, ble_idx = -1;
         uint64_t now = now_ms();
 
         fds[n].fd = bus_fd();
@@ -2494,6 +2568,15 @@ int main(int argc, char **argv)
             fds[n].fd = web_fd;
             fds[n].events = POLLIN;
             fds[n++].revents = 0;
+        }
+        int bfd = ble_proxy_fd();
+        if (bfd >= 0) {
+            ble_idx = n;
+            fds[n].fd = bfd;
+            fds[n].events = POLLIN;
+            fds[n++].revents = 0;
+            if (timeout > 100)
+                timeout = 100; /* flush BLE advertisement batches promptly */
         }
 
         if (state == ST_LISTENING)
@@ -2533,6 +2616,10 @@ int main(int argc, char **argv)
             while (web_next_cmd(&wc))
                 handle_web_cmd(&wc);
         }
+        if (ble_idx >= 0 && fds[ble_idx].revents)
+            ble_proxy_handle_readable();
+        if (ble_proxy_fd() >= 0)
+            ble_proxy_flush();
         if (state == ST_LISTENING)
             pump_microphone();
 
@@ -2563,7 +2650,16 @@ int main(int argc, char **argv)
         if (btn_pending && now >= btn_deadline) {
             int presses = btn_count;
             btn_pending = btn_count = 0;
-            if (presses == 1) {
+            if (presses >= 5) {
+                sat_test_chime();
+                if (portal_active()) {
+                    portal_stop(1);
+                } else {
+                    portal_start(1);
+                }
+                led_update();
+                publish_web_snapshot();
+            } else if (presses == 1) {
                 if (!sendspin_button())
                     action_button();
             } else if (presses == 2) {
@@ -2605,12 +2701,16 @@ int main(int argc, char **argv)
             break;
         }
         if (now >= next_house) {
+            int was_portal = portal_active();
             next_house = now + 1000;
             api_housekeeping();
             ota_tick(now);
             alarms_tick();
+            portal_tick(now);
+            if (portal_active() != was_portal)
+                led_update();
             if (led_solid_active && state == ST_IDLE && !ringing && !cfg.led_night_mode &&
-                !led_preview[0] && !(mic_muted && cfg.led_muted[0])) {
+                !portal_active() && !led_preview[0] && !(mic_muted && cfg.led_muted[0])) {
                 lp5523_apply_rgb(cfg.led_ring_r, cfg.led_ring_g, cfg.led_ring_b);
             }
             publish_web_snapshot();
@@ -2624,6 +2724,8 @@ int main(int argc, char **argv)
     }
 
     /* Leave the device quiet and dark. */
+    ble_proxy_stop();
+    portal_stop(0);
     web_stop();
     if (vol_save_seen || atomic_load(&vol_dirty))
         state_save();

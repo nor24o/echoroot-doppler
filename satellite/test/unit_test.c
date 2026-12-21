@@ -33,6 +33,8 @@
 #include "ota.h"
 #include "alarms.h"
 #include "web.h"
+#include "portal.h"
+#include "ble_proxy.h"
 #include "sendspin/hash.h"
 
 /* ---- test stubs for main.c / mic.c / sendspin --------------------------- */
@@ -47,6 +49,9 @@ struct config cfg = {
     .web_port = 18084,
     .ota_check_hours = 0,
     .ota_trial_commit_s = 120,
+    .captive_portal = 1,
+    .captive_portal_timeout_s = 90,
+    .ble_proxy = 1,
 };
 
 int log_level = LOG_WARN_;
@@ -60,6 +65,7 @@ static int got_light_on = -1, got_light_bri = -1, got_light_r = -1, got_light_g 
 static char got_light_eff[48];
 static int got_night_mode = -1, got_mic_gain = -99, got_duck_gain = -1, got_even_vol = -1, got_wake_sound = -1;
 static int got_test_chime, got_restart, got_reboot;
+static int got_ble_sub = -1, got_ble_mode = 0, got_ble_enabled = 1;
 static char got_ww[32] = "alexa", got_led_idle[48] = "off";
 
 void logmsg(int level, const char *fmt, ...)
@@ -140,6 +146,13 @@ void sat_set_led_idle(const char *pat) { strcopy(got_led_idle, sizeof(got_led_id
 void sat_test_chime(void) { got_test_chime++; }
 void sat_request_restart(void) { got_restart++; }
 void sat_request_reboot(void) { got_reboot++; }
+void sat_ble_subscribe(int subscribed) { got_ble_sub = subscribed; }
+void sat_ble_set_mode(int mode) { got_ble_mode = mode; api_ble_scanner_state(); }
+void sat_ble_set_enabled(int on) { got_ble_enabled = on ? 1 : 0; api_config_states(); }
+int  sat_ble_enabled(void) { return got_ble_enabled; }
+int  sat_ble_state(void) { return got_ble_sub > 0 ? BLE_SCANNER_RUNNING : BLE_SCANNER_IDLE; }
+int  sat_ble_mode(void) { return got_ble_mode; }
+const char *sat_ble_mac(void) { return "02:EC:40:00:00:9A"; }
 const char *sat_config_path(void) { return "/tmp/echo-test-dummy.conf"; }
 void sat_local_alarm_fired(const struct local_alarm *a) { (void)a; got_alarm_fired++; }
 void sat_recent_logs(char *out, size_t cap) { strcopy(out, cap, "0.001 I test-log-line\n"); }
@@ -605,6 +618,105 @@ static void test_esphome_update_and_room_entity(void)
     close(fd);
 }
 
+static void test_portal_and_ble_proxy(void)
+{
+    printf("[6/6] Captive portal helpers, BLE HCI parser, ZigZag sint32, & ESPHome BLE Proxy API...\n");
+
+    /* Portal SSID & captive probe helpers */
+    char ssid[36];
+    portal_build_ssid("00:03:7f:20:a2:74", ssid, sizeof(ssid));
+    assert(strcmp(ssid, "Echo-Setup-A274") == 0);
+    portal_build_ssid("", ssid, sizeof(ssid));
+    assert(strcmp(ssid, "Echo-Setup") == 0);
+    assert(portal_is_captive_probe("/generate_204") == 1);
+    assert(portal_is_captive_probe("/hotspot-detect.html") == 1);
+    assert(portal_is_captive_probe("/connecttest.txt") == 1);
+    assert(portal_is_captive_probe("/api/status") == 0);
+    assert(portal_is_captive_probe("/") == 0);
+
+    /* ZigZag sint32 encoding check (-65 -> 129, 0 -> omitted, 1 -> 2) */
+    struct pbuf zb = {0};
+    pb_sint32(&zb, 2, -65);
+    assert(zb.len == 3);
+    struct pbr zr = { zb.p, zb.p + zb.len };
+    struct pbfield zf;
+    assert(pb_next(&zr, &zf) == 1 && zf.num == 2 && zf.wire == 0 && zf.v == 129);
+    pb_free(&zb);
+
+    /* Raw HCI LE Advertising Report parsing (2 reports in one HCI event) */
+    uint8_t hci_pkt[] = {
+        0x04, 0x3E, 27,       /* HCI_EVENT_PKT, EVT_LE_META_EVENT, plen=27 */
+        0x02,                 /* SUBEVT_LE_ADV_REPORT */
+        0x02,                 /* num_reports = 2 */
+        /* Report 1: public addr 11:22:33:44:55:66 (LE on wire), 3 bytes data, rssi=-65 (0xBF) */
+        0x00, 0x00, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x03, 0x02, 0x01, 0x06, 0xBF,
+        /* Report 2: random addr AA:BB:CC:DD:EE:FF (LE on wire), 2 bytes data, rssi=-80 (0xB0) */
+        0x03, 0x01, 0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x02, 0xAA, 0xBB, 0xB0
+    };
+    struct ble_adv advs[4];
+    int got = ble_proxy_parse_hci_event(hci_pkt, sizeof(hci_pkt), advs, 4);
+    assert(got == 2);
+    assert(advs[0].address == 0x112233445566ULL);
+    assert(advs[0].address_type == 0);
+    assert(advs[0].rssi == -65);
+    assert(advs[0].data_len == 3 && advs[0].data[0] == 0x02 && advs[0].data[2] == 0x06);
+    assert(advs[1].address == 0xAABBCCDDEEFFULL);
+    assert(advs[1].address_type == 1);
+    assert(advs[1].rssi == -80);
+    assert(advs[1].data_len == 2 && advs[1].data[1] == 0xBB);
+
+    /* Truncated/non-LE HCI packets must safely return 0 */
+    assert(ble_proxy_parse_hci_event(hci_pkt, 8, advs, 4) == 0);
+    uint8_t bad_pkt[] = { 0x04, 0x0E, 0x04, 0x01, 0x0B, 0x20, 0x00 };
+    assert(ble_proxy_parse_hci_event(bad_pkt, sizeof(bad_pkt), advs, 4) == 0);
+
+    /* ESPHome API Bluetooth Proxy subscribe + raw adv batch + set mode + unsubscribe */
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)cfg.port) };
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    assert(connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0);
+
+    uint8_t req[256];
+    size_t n = 0;
+    /* Hello (1) + DeviceInfo (9) + SubscribeBLEAdv (66) + SetBLEMode active (127) */
+    req[n++] = 0; req[n++] = 0; req[n++] = 1;
+    req[n++] = 0; req[n++] = 0; req[n++] = 9;
+    req[n++] = 0; req[n++] = 0; req[n++] = 66;
+    struct pbuf mp = {0};
+    pb_uint(&mp, 1, 1); /* ACTIVE */
+    req[n++] = 0;
+    n += put_varint(req + n, mp.len);
+    n += put_varint(req + n, 127);
+    memcpy(req + n, mp.p, mp.len);
+    n += mp.len;
+    pb_free(&mp);
+
+    assert(send(fd, req, n, 0) == (ssize_t)n);
+    pump_api();
+    assert(got_ble_sub == 1);
+    assert(got_ble_mode == 1);
+
+    /* Emit batched raw BLE advertisements and confirm client receives them */
+    api_ble_advertisements(advs, 2);
+    pump_api();
+
+    uint8_t rx[4096];
+    ssize_t r = recv(fd, rx, sizeof(rx), MSG_DONTWAIT);
+    assert(r > 0);
+    int found_mac = 0;
+    for (ssize_t i = 0; i + 17 <= r; i++)
+        if (memcmp(rx + i, "02:EC:40:00:00:9A", 17) == 0) found_mac = 1;
+    assert(found_mac == 1);
+
+    /* Unsubscribe (87) -> sat_ble_subscribe(0) */
+    uint8_t unsub[3] = { 0, 0, 87 };
+    assert(send(fd, unsub, 3, 0) == 3);
+    pump_api();
+    assert(got_ble_sub == 0);
+    close(fd);
+}
+
 int main(void)
 {
     test_ota_helpers();
@@ -612,6 +724,7 @@ int main(void)
     test_alarms();
     test_web_ui();
     test_esphome_update_and_room_entity();
+    test_portal_and_ble_proxy();
     printf("ALL UNIT & INTEGRATION TESTS PASSED!\n");
     return 0;
 }

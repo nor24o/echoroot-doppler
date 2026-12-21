@@ -32,6 +32,11 @@ enum web_cmd_type {
     WCMD_OTA_INSTALL,
     WCMD_RESTART,
     WCMD_REBOOT,
+    WCMD_PORTAL_START,
+    WCMD_PORTAL_STOP,
+    WCMD_WIFI_SAVED,
+    WCMD_SET_BLE_PROXY,    /* ival = 0/1 */
+    WCMD_SET_BLE_MODE,     /* ival = 0(passive)/1(active) */
     WCMD_APPLY_CONFIG,     /* key=sval, value=sval2 */
 };
 
@@ -91,6 +96,15 @@ struct web_snapshot {
     char snapcast_host[128];
     char sys_time[48];
     long uptime_s;
+    int captive_portal;
+    int captive_portal_timeout_s;
+    int portal_active;
+    char portal_ssid[36];
+    int ble_proxy_enabled;
+    int ble_proxy_state;
+    int ble_proxy_mode;
+    unsigned long ble_proxy_advs;
+    char ble_proxy_mac[18];
 };
 
 int  web_init(void);             /* returns pollable event fd, or -1 if disabled/error */

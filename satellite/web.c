@@ -28,6 +28,7 @@
 #include "web.h"
 #include "ota.h"
 #include "alarms.h"
+#include "portal.h"
 
 #define WEB_CMD_QUEUE 64
 #define WEB_REQ_MAX   16384
@@ -342,6 +343,21 @@ static int write_wifi_config(const char *ssid, const char *psk)
 
 static void handle_wifi_scan(int fd)
 {
+    /* In captive portal AP mode, wlan0 may not scan; serve cached scan if present */
+    if (portal_active()) {
+        FILE *cf = fopen(portal_cached_scan_path(), "r");
+        if (cf) {
+            char cbuf[8192];
+            size_t cn = fread(cbuf, 1, sizeof(cbuf) - 1, cf);
+            fclose(cf);
+            if (cn > 0) {
+                cbuf[cn] = 0;
+                send_json(fd, 200, cbuf);
+                return;
+            }
+        }
+    }
+
     char out[8192];
     size_t pos = 0;
     pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "{\"networks\":[");
@@ -665,6 +681,8 @@ static void handle_status(int fd)
     char e_sum[1024], e_rurl[1024], e_oerr[400], e_eff[128], e_loc[48], e_time[96];
     char e_li[128], e_lw[128], e_ll[128], e_lt[128], e_ls[128], e_le[128], e_ltm[128], e_lm[128], e_lmon[128];
     char e_sw[340], e_sd[340], e_se[340], e_st[340], e_sm[340], e_su[340];
+    char e_pssid[96];
+    web_json_escape(s.portal_ssid, e_pssid, sizeof(e_pssid));
     web_json_escape(s.name, e_name, sizeof(e_name));
     web_json_escape(s.friendly_name, e_fname, sizeof(e_fname));
     web_json_escape(s.allow, e_allow, sizeof(e_allow));
@@ -723,6 +741,9 @@ static void handle_status(int fd)
              "\"room_stream_enabled\":%s,\"room_listeners\":%d,"
              "\"airplay_running\":%s,\"snapcast_running\":%s,\"snapcast_host\":\"%s\","
              "\"sys_time\":\"%s\",\"uptime_s\":%ld,"
+             "\"captive_portal\":%s,\"captive_portal_timeout_s\":%d,"
+             "\"portal_active\":%s,\"portal_ssid\":\"%s\","
+             "\"ble_proxy\":{\"enabled\":%s,\"state\":%d,\"mode\":%d,\"advs\":%lu,\"mac\":\"%s\"},"
              "\"ota\":{\"checked\":%s,\"checking\":%s,\"in_progress\":%s,"
              "\"progress\":%.0f,\"update_available\":%s,\"trial_active\":%s,"
              "\"current_version\":\"%s\",\"latest_version\":\"%s\","
@@ -749,6 +770,10 @@ static void handle_status(int fd)
              s.room_stream_enabled ? "true" : "false", s.room_listeners,
              s.airplay_running ? "true" : "false", s.snapcast_running ? "true" : "false", e_shost,
              e_time, s.uptime_s,
+             s.captive_portal ? "true" : "false", s.captive_portal_timeout_s,
+             s.portal_active ? "true" : "false", e_pssid,
+             s.ble_proxy_enabled ? "true" : "false", s.ble_proxy_state, s.ble_proxy_mode,
+             s.ble_proxy_advs, s.ble_proxy_mac,
              o.checked ? "true" : "false", o.checking ? "true" : "false",
              o.in_progress ? "true" : "false", (double)o.progress,
              o.update_available ? "true" : "false", o.trial_active ? "true" : "false",
@@ -845,8 +870,9 @@ static const char INDEX_HTML[] =
 ".toast{position:fixed;bottom:16px;right:16px;background:#1f2937;border:1px solid var(--ac);padding:10px 14px;border-radius:10px;display:none;z-index:99}"
 "</style></head><body>"
 "<header><h1><span id='hdrName'>Echo</span> <span id='hdrVer' class='badge'>v0</span> <span id='hdrState' class='badge'>...</span></h1>"
-"<div class='row' style='margin:0'><span id='hdrHA' class='badge'>HA</span><span id='hdrNight' class='badge warn' style='display:none'>NIGHT MODE</span><span id='hdrTrial' class='badge warn' style='display:none'>OTA TRIAL</span>"
+"<div class='row' style='margin:0'><span id='hdrHA' class='badge'>HA</span><span id='hdrPortal' class='badge warn' style='display:none'>SETUP AP</span><span id='hdrNight' class='badge warn' style='display:none'>NIGHT MODE</span><span id='hdrTrial' class='badge warn' style='display:none'>OTA TRIAL</span>"
 "<button onclick='api(\"/api/stop-ringing\")'>Stop Ringing</button><button onclick='api(\"/api/restart\")'>Restart</button><button class='danger' onclick='if(confirm(\"Reboot Echo?\"))api(\"/api/reboot\")'>Reboot</button></div></header>"
+"<div id='portalBanner' style='display:none;background:rgba(210,153,34,.22);border-bottom:1px solid var(--warn);padding:10px 20px;text-align:center;font-weight:600;color:#ffd28a'>Wi-Fi Setup Hotspot Active (<span id='portalBannerSsid'>Echo-Setup</span>) — enter your Wi-Fi network below and click Save Wi-Fi.</div>"
 "<main>"
 "<section class='card'><h2>Voice &amp; Audio</h2>"
 "<label>Volume: <b id='volVal'>0%</b></label>"
@@ -858,6 +884,8 @@ static const char INDEX_HTML[] =
 "<div class='kv'><span>MAC</span><span id='kvMac'>-</span></div>"
 "<div class='kv'><span>Current LED</span><span id='kvLed'>-</span></div>"
 "<div class='kv'><span>Bluetooth A2DP</span><span id='kvBt'>-</span></div>"
+"<div class='kv'><span>BLE Proxy (HA)</span><span id='kvBle'>-</span></div>"
+"<div class='row'><button id='btnBle' onclick='toggleBle()'>BLE Proxy</button><button id='btnBleMode' onclick='toggleBleMode()'>Mode: Passive</button></div>"
 "<div class='row'><button class='pri' onclick='api(\"/api/bt\",\"action=pair\")'>Pair Bluetooth</button><button onclick='api(\"/api/bt\",\"action=stop\")'>Stop Discovery</button></div>"
 "</section>"
 
@@ -966,7 +994,10 @@ static const char INDEX_HTML[] =
 "<label>Wi-Fi Network (SSID)</label><div class='row'><input id='wifiSsid' type='text' placeholder='Your Wi-Fi' style='flex:1'><button onclick='scanWifi()'>Scan</button></div>"
 "<div id='wifiList' class='row'></div>"
 "<label>Wi-Fi Password</label><input id='wifiPsk' type='password' placeholder='8-63 chars (blank for open)'>"
-"<div class='row'><button class='pri' onclick='saveWifi()'>Save Wi-Fi</button></div>"
+"<div class='row'><button class='pri' onclick='saveWifi()'>Save Wi-Fi</button><button id='btnPortal' onclick='togglePortal()'>Start Setup AP</button></div>"
+"<div class='grid2'>"
+"<label>Captive Portal Fallback<select id='cfgPortal'><option value='1'>Auto AP if offline</option><option value='0'>Disabled</option></select></label>"
+"<label>Offline Timeout (s)<input id='cfgPortalSec' type='number' min='15' max='600'></label></div>"
 "<hr style='border:0;border-top:1px solid var(--bd);margin:12px 0'>"
 "<label>Home Assistant Allowed IPs (comma-separated)</label><input id='cfgAllow' type='text'>"
 "<label>Friendly Name</label><input id='cfgFname' type='text'>"
@@ -995,6 +1026,14 @@ static const char INDEX_HTML[] =
 "hdrName.textContent=S.friendly_name||S.name;hdrVer.textContent='v'+S.version;hdrState.textContent=S.state;"
 "hdrHA.textContent=S.ha_connected?'HA Connected':'HA Disconnected';hdrHA.className='badge '+(S.ha_connected?'ok':'warn');"
 "hdrNight.style.display=S.led_night_mode?'inline-block':'none';"
+"hdrPortal.style.display=S.portal_active?'inline-block':'none';"
+"portalBanner.style.display=S.portal_active?'block':'none';portalBannerSsid.textContent=S.portal_ssid||'Echo-Setup';"
+"btnPortal.textContent=S.portal_active?'Stop Setup AP':'Start Setup AP';"
+"setIfIdle(cfgPortal,S.captive_portal?'1':'0');setIfIdle(cfgPortalSec,S.captive_portal_timeout_s||90);"
+"const bp=S.ble_proxy||{};const stN=['Idle','Starting','Running','Failed','Stopping','Stopped'];"
+"kvBle.textContent=!bp.enabled?'Disabled':((stN[bp.state]||'Unknown')+' · '+(bp.advs||0)+' pkts ('+(bp.mac||'-')+')');"
+"btnBle.textContent='BLE Proxy: '+(bp.enabled?'ON':'OFF');btnBle.className=bp.enabled?'pri':'';"
+"btnBleMode.textContent='BLE Scan: '+(bp.mode?'Active':'Passive');"
 "hdrTrial.style.display=S.ota.trial_active?'inline-block':'none';"
 "volSlider.value=S.volume;volVal.textContent=S.volume+'%';"
 "btnSpkMute.textContent=S.speaker_muted?'Unmute Speaker':'Mute Speaker';"
@@ -1041,11 +1080,14 @@ static const char INDEX_HTML[] =
 "function toggleRoom(){api('/api/room-stream','enabled='+(S.room_stream_enabled?0:1));}"
 "function toggleRing(){api('/api/led/light','on='+(S.led_ring_on?0:1));}"
 "function toggleNight(){api('/api/led/light','night_mode='+(S.led_night_mode?0:1));}"
+"function togglePortal(){api('/api/portal','action='+(S.portal_active?'stop':'start'));}"
+"function toggleBle(){const on=!(S.ble_proxy&&S.ble_proxy.enabled);api('/api/ble-proxy','enabled='+(on?1:0));}"
+"function toggleBleMode(){const m=(S.ble_proxy&&S.ble_proxy.mode)?0:1;api('/api/ble-proxy','mode='+m);}"
 "function setHexColor(hex){ledColor.value=hex;const r=parseInt(hex.slice(1,3),16),g=parseInt(hex.slice(3,5),16),b=parseInt(hex.slice(5,7),16);S.led_ring_on=true;S.led_ring_r=r;S.led_ring_g=g;S.led_ring_b=b;api('/api/led/light',`on=1&r=${r}&g=${g}&b=${b}&effect=None`);}"
 "async function saveLedStates(){const q=LS_KEYS.map(k=>`led_${k}=${encodeURIComponent(document.getElementById('ls_'+k).value)}`).join('&');await api('/api/config',q);}"
 "async function saveSounds(){const q=SND_KEYS.map(([k])=>`sound_${k}=${encodeURIComponent(document.getElementById('snd_'+k).value)}`).join('&');await api('/api/config',q);}"
 "async function saveTuning(){const q=`mic_gain_db=${cfgGain.value}&even_volume=${cfgEven.value}&tts_rate=${cfgTts.value}&noise_suppression=${cfgNs.value}&auto_gain=${cfgAgc.value}&volume_multiplier=${cfgVmul.value}&locale=${encodeURIComponent(cfgLoc.value)}&sendspin_duck_gain_db=${cfgDuck.value}&sendspin_output_latency_ms=${cfgLat.value}&start_timeout_ms=${cfgTStart.value}&listen_timeout_ms=${cfgTListen.value}&think_timeout_ms=${cfgTThink.value}&conversation_timeout_s=${cfgTConv.value}&ring_seconds=${cfgTRing.value}`;await api('/api/config',q);}"
-"async function saveCfg(){await api('/api/config',`allow=${encodeURIComponent(cfgAllow.value)}&friendly_name=${encodeURIComponent(cfgFname.value)}&ota_check_hours=${encodeURIComponent(cfgOtaH.value)}&tls_insecure=${encodeURIComponent(cfgTls.value)}`);}"
+"async function saveCfg(){await api('/api/config',`allow=${encodeURIComponent(cfgAllow.value)}&friendly_name=${encodeURIComponent(cfgFname.value)}&ota_check_hours=${encodeURIComponent(cfgOtaH.value)}&tls_insecure=${encodeURIComponent(cfgTls.value)}&captive_portal=${encodeURIComponent(cfgPortal.value)}&captive_portal_timeout_s=${encodeURIComponent(cfgPortalSec.value)}`);}"
 "async function loadRawConf(){const r=await fetch('/api/config/raw',{headers:hdrs()});if(!r.ok)return;const d=await r.json();rawConf.value=d.content||'';toast('Loaded '+(d.path||'config'));}"
 "async function saveRawConf(){if(!confirm('Overwrite config file? Restart satellite afterwards to reload all keys.'))return;await api('/api/config/raw','content='+encodeURIComponent(rawConf.value));}"
 "async function loadAlarms(){const r=await fetch('/api/alarms',{headers:hdrs()});if(!r.ok)return;const d=await r.json();const ds=['Su','Mo','Tu','We','Th','Fr','Sa'];"
@@ -1074,7 +1116,7 @@ static const char INDEX_HTML[] =
 
 static int check_auth(const char *req, const char *query)
 {
-    if (!cfg.web_token[0])
+    if (!cfg.web_token[0] || portal_active())
         return 1;
     char want[192];
     snprintf(want, sizeof(want), "Authorization: Bearer %s", cfg.web_token);
@@ -1131,6 +1173,19 @@ static void handle_client(int fd)
     }
     const char *body = strstr(buf, "\r\n\r\n");
     body = body ? body + 4 : "";
+
+    /* Captive portal OS probes (Android/iOS/Windows/Firefox) redirect to setup UI */
+    if (!strcmp(method, "GET") && portal_active() && portal_is_captive_probe(target)) {
+        static const char redir[] =
+            "HTTP/1.1 302 Found\r\n"
+            "Location: http://192.168.4.1/\r\n"
+            "Cache-Control: no-store\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n\r\n";
+        send_all(fd, redir, sizeof(redir) - 1);
+        close(fd);
+        return;
+    }
 
     /* Serve dashboard HTML without bearer header so the page can load */
     if (!strcmp(method, "GET") && (!strcmp(target, "/") || !strcmp(target, "/index.html"))) {
@@ -1371,10 +1426,45 @@ static void handle_client(int fd)
     } else if (!strcmp(method, "POST") && !strcmp(target, "/api/wifi/save")) {
         web_form_get(body, "ssid", v1, sizeof(v1));
         web_form_get(body, "psk", v2, sizeof(v2));
-        if (write_wifi_config(v1, v2) == 0)
-            send_json(fd, 200, "{\"ok\":true,\"message\":\"Wi-Fi saved & reconfiguring\"}");
-        else
+        if (write_wifi_config(v1, v2) == 0) {
+            wc.type = WCMD_WIFI_SAVED;
+            post_cmd(&wc);
+            send_json(fd, 200, "{\"ok\":true,\"message\":\"Wi-Fi saved & reconnecting...\"}");
+        } else {
             send_json(fd, 400, "{\"error\":\"invalid SSID or password (8-63 chars)\"}");
+        }
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/portal")) {
+        web_form_get(body, "action", v1, sizeof(v1));
+        if (!strcmp(v1, "start")) {
+            wc.type = WCMD_PORTAL_START;
+            post_cmd(&wc);
+            send_json(fd, 200, "{\"ok\":true,\"message\":\"Starting Wi-Fi setup hotspot...\"}");
+        } else if (!strcmp(v1, "stop")) {
+            wc.type = WCMD_PORTAL_STOP;
+            post_cmd(&wc);
+            send_json(fd, 200, "{\"ok\":true,\"message\":\"Stopping hotspot & reconnecting Wi-Fi...\"}");
+        } else {
+            send_json(fd, 400, "{\"error\":\"invalid action\"}");
+        }
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/ble-proxy")) {
+        int any = 0;
+        if (web_form_get(body, "enabled", v1, sizeof(v1)) == 0 && v1[0]) {
+            wc.type = WCMD_SET_BLE_PROXY;
+            wc.ival = atoi(v1) ? 1 : 0;
+            post_cmd(&wc);
+            any = 1;
+        }
+        if (web_form_get(body, "mode", v2, sizeof(v2)) == 0 && v2[0]) {
+            memset(&wc, 0, sizeof(wc));
+            wc.type = WCMD_SET_BLE_MODE;
+            wc.ival = atoi(v2) ? 1 : 0;
+            post_cmd(&wc);
+            any = 1;
+        }
+        if (any)
+            send_json(fd, 200, "{\"ok\":true,\"message\":\"BLE Proxy updated\"}");
+        else
+            send_json(fd, 400, "{\"error\":\"missing enabled or mode\"}");
     } else if (!strcmp(method, "POST") && !strcmp(target, "/api/config")) {
         int any = 0;
         if (web_form_get(body, "allow", v1, sizeof(v1)) == 0 && (!v1[0] || web_valid_host_token(v1))) {
@@ -1388,6 +1478,7 @@ static void handle_client(int fd)
             "sendspin_output_latency_ms", "start_timeout_ms", "listen_timeout_ms",
             "think_timeout_ms", "conversation_timeout_s", "ring_seconds",
             "ota_check_hours", "tls_insecure", "led_brightness", "led_night_mode",
+            "captive_portal", "captive_portal_timeout_s", "ble_proxy",
         };
         for (size_t i = 0; i < sizeof(simple_keys) / sizeof(simple_keys[0]); i++) {
             if (web_form_get(body, simple_keys[i], v1, sizeof(v1)) == 0 && v1[0]) {

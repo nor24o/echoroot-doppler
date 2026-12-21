@@ -23,6 +23,7 @@
 
 #include "sat.h"
 #include "ota.h"
+#include "ble_proxy.h"
 
 #define API_MAJOR 1
 #define API_MINOR 14
@@ -40,12 +41,15 @@ enum {
     MSG_LIST_SELECT = 52, MSG_SELECT_STATE = 53, MSG_SELECT_COMMAND = 54,
     MSG_LIST_BUTTON = 61, MSG_BUTTON_COMMAND = 62,
     MSG_LIST_MEDIA_PLAYER = 63, MSG_MEDIA_PLAYER_STATE = 64, MSG_MEDIA_PLAYER_COMMAND = 65,
+    MSG_SUBSCRIBE_BLE_ADV = 66, MSG_UNSUBSCRIBE_BLE_ADV = 87,
     MSG_VA_SUBSCRIBE = 89, MSG_VA_REQUEST = 90, MSG_VA_RESPONSE = 91, MSG_VA_EVENT = 92,
+    MSG_BLE_RAW_ADV = 93,
     MSG_VA_AUDIO = 106, MSG_VA_TIMER = 115,
     MSG_LIST_UPDATE = 116, MSG_UPDATE_STATE = 117, MSG_UPDATE_COMMAND = 118,
     MSG_VA_ANNOUNCE = 119,
     MSG_VA_ANNOUNCE_FINISHED = 120, MSG_VA_CONFIG_REQ = 121, MSG_VA_CONFIG_RESP = 122,
     MSG_VA_SET_CONFIG = 123,
+    MSG_BLE_SCANNER_STATE = 126, MSG_BLE_SCANNER_SET_MODE = 127,
 };
 
 #define COLOR_MODE_RGB      35
@@ -68,6 +72,11 @@ enum {
 #define MP_STOP           (1 << 12)
 #define MP_BROWSE_MEDIA   (1 << 17)
 #define MP_MEDIA_ANNOUNCE (1 << 20)
+
+/* BluetoothProxyFeature bits (aioesphomeapi model.py) */
+#define BLE_PROXY_PASSIVE_SCAN       (1 << 0)
+#define BLE_PROXY_RAW_ADVERTISEMENTS (1 << 5)
+#define BLE_PROXY_STATE_AND_MODE     (1 << 6)
 
 #define VA_REQUEST_USE_VAD 1
 
@@ -94,6 +103,7 @@ enum {
 #define TEST_CHIME_KEY       0x65636814u /* button: play test chime */
 #define RESTART_SAT_KEY      0x65636815u /* button: restart echo-satellite */
 #define REBOOT_ECHO_KEY      0x65636816u /* button: reboot Echo */
+#define BLE_PROXY_KEY        0x65636817u /* switch: Home Assistant BLE proxy */
 
 #define MAX_CONN 4
 #define RX_MAX (64 * 1024)
@@ -109,7 +119,7 @@ struct conn {
     size_t rx_len;
     struct pbuf tx;
     size_t tx_off;
-    int hello, states, closing;
+    int hello, states, ble_sub, closing;
     uint64_t last_rx, last_ping;
 };
 
@@ -129,9 +139,19 @@ static void conn_close(struct conn *c, const char *why)
      * stack may still be parsing a message out of it. */
     pb_free(&c->tx);
     c->tx_off = 0;
+    int had_ble = c->ble_sub;
+    c->ble_sub = 0;
     if (voice == c) {
         voice = NULL;
         sat_voice_client_changed(0);
+    }
+    if (had_ble) {
+        int any = 0;
+        for (int i = 0; i < MAX_CONN; i++)
+            if (conns[i].fd >= 0 && conns[i].ble_sub)
+                any = 1;
+        if (!any)
+            sat_ble_subscribe(0);
     }
 }
 
@@ -202,8 +222,15 @@ static void send_device_info(struct conn *c)
     pb_str(&scratch, 6, "Amazon Echo (1st generation)");
     pb_str(&scratch, 8, "echoroot.echo-satellite");
     pb_str(&scratch, 9, SAT_VERSION);
+    if (cfg.web_port > 0)
+        pb_uint(&scratch, 10, (uint64_t)cfg.web_port);
     pb_str(&scratch, 12, "Amazon");
     pb_str(&scratch, 13, cfg.friendly_name);
+    if (sat_ble_enabled()) {
+        pb_uint(&scratch, 15, BLE_PROXY_PASSIVE_SCAN | BLE_PROXY_RAW_ADVERTISEMENTS |
+                                  BLE_PROXY_STATE_AND_MODE);
+        pb_str(&scratch, 18, sat_ble_mac());
+    }
     pb_uint(&scratch, 17, VA_FEATURE_VOICE_ASSISTANT | VA_FEATURE_API_AUDIO | VA_FEATURE_TIMERS |
                               VA_FEATURE_ANNOUNCE | VA_FEATURE_START_CONVERSATION);
     conn_send(c, MSG_DEVICE_INFO_RESP, &scratch);
@@ -342,6 +369,14 @@ static void send_entities(struct conn *c)
     pb_fixed32(&scratch, 2, WAKE_SOUND_KEY);
     pb_str(&scratch, 3, "Wake chime");
     pb_str(&scratch, 5, "mdi:bell-ring-outline");
+    pb_uint(&scratch, 8, ENTITY_CAT_CONFIG);
+    conn_send(c, MSG_LIST_SWITCH, &scratch);
+
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "ble_proxy");
+    pb_fixed32(&scratch, 2, BLE_PROXY_KEY);
+    pb_str(&scratch, 3, "Bluetooth proxy");
+    pb_str(&scratch, 5, "mdi:bluetooth-transfer");
     pb_uint(&scratch, 8, ENTITY_CAT_CONFIG);
     conn_send(c, MSG_LIST_SWITCH, &scratch);
 
@@ -564,11 +599,53 @@ static void send_select_state(struct conn *c, uint32_t key, const char *val)
     conn_send(c, MSG_SELECT_STATE, &scratch);
 }
 
+static void send_ble_scanner_state(struct conn *c)
+{
+    pb_reset(&scratch);
+    pb_uint(&scratch, 1, (uint64_t)sat_ble_state());
+    pb_uint(&scratch, 2, (uint64_t)sat_ble_mode());
+    pb_uint(&scratch, 3, (uint64_t)sat_ble_mode());
+    conn_send(c, MSG_BLE_SCANNER_STATE, &scratch);
+}
+
+void api_ble_scanner_state(void)
+{
+    for (int i = 0; i < MAX_CONN; i++)
+        if (conns[i].fd >= 0 && (conns[i].ble_sub || conns[i].states))
+            send_ble_scanner_state(&conns[i]);
+}
+
+void api_ble_advertisements(const struct ble_adv *advs, int n)
+{
+    if (!advs || n <= 0)
+        return;
+    int any = 0;
+    for (int i = 0; i < MAX_CONN; i++)
+        if (conns[i].fd >= 0 && conns[i].ble_sub)
+            any = 1;
+    if (!any)
+        return;
+    pb_reset(&scratch);
+    for (int i = 0; i < n; i++) {
+        pb_reset(&scratch2);
+        pb_uint(&scratch2, 1, advs[i].address);
+        pb_sint32(&scratch2, 2, advs[i].rssi);
+        pb_uint(&scratch2, 3, advs[i].address_type);
+        if (advs[i].data_len > 0)
+            pb_bytes(&scratch2, 4, advs[i].data, advs[i].data_len);
+        pb_sub(&scratch, 1, &scratch2);
+    }
+    for (int i = 0; i < MAX_CONN; i++)
+        if (conns[i].fd >= 0 && conns[i].ble_sub)
+            conn_send(&conns[i], MSG_BLE_RAW_ADV, &scratch);
+}
+
 static void send_config_states(struct conn *c)
 {
     send_bool_state(c, MSG_SWITCH_STATE, NIGHT_MODE_KEY, sat_night_mode());
     send_bool_state(c, MSG_SWITCH_STATE, EVEN_VOLUME_KEY, cfg.even_volume);
     send_bool_state(c, MSG_SWITCH_STATE, WAKE_SOUND_KEY, sat_wake_sound_enabled());
+    send_bool_state(c, MSG_SWITCH_STATE, BLE_PROXY_KEY, sat_ble_enabled());
     send_number_state(c, LED_BRIGHTNESS_KEY, (float)sat_led_brightness());
     send_number_state(c, MIC_GAIN_KEY, (float)cfg.mic_gain_db);
     send_number_state(c, DUCK_GAIN_KEY, (float)cfg.sendspin_duck_gain_db);
@@ -783,6 +860,8 @@ static void on_entity_command(int type, const uint8_t *p, size_t len)
         sat_set_even_volume(on);
     else if (type == MSG_SWITCH_COMMAND && key == WAKE_SOUND_KEY)
         sat_set_wake_sound(on);
+    else if (type == MSG_SWITCH_COMMAND && key == BLE_PROXY_KEY)
+        sat_ble_set_enabled(on);
     else if (type == MSG_BUTTON_COMMAND && key == STOP_RINGING_KEY)
         sat_stop_ringing();
     else if (type == MSG_BUTTON_COMMAND && key == BT_PAIRING_KEY)
@@ -963,6 +1042,29 @@ static void handle(struct conn *c, int type, const uint8_t *p, size_t len)
     case MSG_BUTTON_COMMAND:
         on_entity_command(type, p, len);
         break;
+    case MSG_SUBSCRIBE_BLE_ADV:
+        c->ble_sub = 1;
+        sat_ble_subscribe(1);
+        send_ble_scanner_state(c);
+        break;
+    case MSG_UNSUBSCRIBE_BLE_ADV: {
+        c->ble_sub = 0;
+        int any = 0;
+        for (int i = 0; i < MAX_CONN; i++)
+            if (conns[i].fd >= 0 && conns[i].ble_sub)
+                any = 1;
+        if (!any)
+            sat_ble_subscribe(0);
+        break;
+    }
+    case MSG_BLE_SCANNER_SET_MODE: {
+        int mode = 0;
+        while (pb_next(&r, &f) > 0)
+            if (f.num == 1)
+                mode = (int)f.v;
+        sat_ble_set_mode(mode);
+        break;
+    }
     case MSG_VA_SUBSCRIBE: {
         int subscribe = 0;
         while (pb_next(&r, &f) > 0)
