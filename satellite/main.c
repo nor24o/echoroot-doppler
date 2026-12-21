@@ -152,7 +152,9 @@ static char led_current[48];
 static char led_preview[48];
 static char alarm_led_override[48];
 static uint64_t led_rgb_apply_at;    /* deferred solid RGB write after ledd settles */
+static int led_rgb_reapply_left;     /* staggered re-apply count to outlast ledd fade-out */
 static int led_solid_active;
+static void publish_web_snapshot(void);
 static char config_path_active[160] = "/etc/echo-satellite.conf";
 static uint64_t start_mono_ms;
 static int room_stream_on;
@@ -894,6 +896,17 @@ static void lp5523_apply_rgb(int r, int g, int b)
     }
 }
 
+static void lp5523_stop_engines(void)
+{
+    for (int addr = 2; addr <= 5; addr++) {
+        for (int eng = 1; eng <= 3; eng++) {
+            char path[72];
+            snprintf(path, sizeof(path), "/sys/bus/i2c/devices/2-003%d/engine%d_mode", addr, eng);
+            write_sysfs_str(path, "disabled\n");
+        }
+    }
+}
+
 static void led_update(void)
 {
     const char *p = NULL;
@@ -934,11 +947,13 @@ static void led_update(void)
         if (!led_solid_active) {
             bus_set_str(SVC_LEDD, "Pattern", "off");
             led_solid_active = 1;
-            led_rgb_apply_at = now_ms() + 80;
-        } else {
-            lp5523_apply_rgb(cfg.led_ring_r, cfg.led_ring_g, cfg.led_ring_b);
-            led_rgb_apply_at = 0;
         }
+        lp5523_stop_engines();
+        lp5523_apply_rgb(cfg.led_ring_r, cfg.led_ring_g, cfg.led_ring_b);
+        /* Re-apply at +150ms, +450ms, +900ms so any in-flight ledd fade-out
+         * (typically 250-600ms) can never overwrite our chosen solid color. */
+        led_rgb_reapply_left = 3;
+        led_rgb_apply_at = now_ms() + 150;
         strcopy(led_current, sizeof(led_current), tag);
         return;
     }
@@ -946,6 +961,7 @@ static void led_update(void)
     int was_solid = led_solid_active;
     led_solid_active = 0;
     led_rgb_apply_at = 0;
+    led_rgb_reapply_left = 0;
     if (!p || !*p)
         return;
     if (!was_solid && !strcmp(p, led_current))
@@ -1633,24 +1649,26 @@ void sat_light_command(int has_state, int on, int has_brightness, int brightness
                        int has_rgb, int r, int g, int b, int has_effect, const char *effect)
 {
     char num[16];
+    int cleared_night = 0;
+    int cleared_effect = 0;
+
     if (has_state) {
         cfg.led_ring_on = on ? 1 : 0;
-        if (cfg.led_ring_on && cfg.led_night_mode) {
-            cfg.led_night_mode = 0;
-            config_persist_key("led_night_mode", "0");
-            api_config_states();
-        }
         if (!cfg.led_ring_on)
             led_preview[0] = 0;
-        config_persist_key("led_ring_on", cfg.led_ring_on ? "1" : "0");
+    } else if (has_rgb) {
+        cfg.led_ring_on = 1;
+        has_state = 1;
+    }
+    if (cfg.led_ring_on && cfg.led_night_mode) {
+        cfg.led_night_mode = 0;
+        cleared_night = 1;
     }
     if (has_brightness) {
         if (brightness < 0) brightness = 0;
         if (brightness > 100) brightness = 100;
         cfg.led_brightness = brightness;
         lp5523_apply_brightness(cfg.led_brightness);
-        snprintf(num, sizeof(num), "%d", cfg.led_brightness);
-        config_persist_key("led_brightness", num);
     }
     if (has_rgb) {
         if (r < 0) r = 0;
@@ -1664,20 +1682,39 @@ void sat_light_command(int has_state, int on, int has_brightness, int brightness
         cfg.led_ring_b = b;
         if (!has_effect) {
             strcopy(cfg.led_ring_effect, sizeof(cfg.led_ring_effect), "None");
-            config_persist_key("led_ring_effect", "None");
+            cleared_effect = 1;
         }
-        snprintf(num, sizeof(num), "%d", r); config_persist_key("led_ring_r", num);
-        snprintf(num, sizeof(num), "%d", g); config_persist_key("led_ring_g", num);
-        snprintf(num, sizeof(num), "%d", b); config_persist_key("led_ring_b", num);
     }
     if (has_effect && effect) {
         const char *ef = (*effect) ? effect : "None";
         strcopy(cfg.led_ring_effect, sizeof(cfg.led_ring_effect), ef);
-        config_persist_key("led_ring_effect", cfg.led_ring_effect);
     }
+
+    /* Apply hardware LEDs and publish HA + Web UI state immediately before
+     * synchronous eMMC config writes so neither HA nor the Web UI ever sees
+     * stale RGB/state values. */
     led_update();
     api_light_state();
     api_config_states();
+    publish_web_snapshot();
+
+    if (cleared_night)
+        config_persist_key("led_night_mode", "0");
+    if (has_state)
+        config_persist_key("led_ring_on", cfg.led_ring_on ? "1" : "0");
+    if (has_brightness) {
+        snprintf(num, sizeof(num), "%d", cfg.led_brightness);
+        config_persist_key("led_brightness", num);
+    }
+    if (has_rgb) {
+        if (cleared_effect)
+            config_persist_key("led_ring_effect", "None");
+        snprintf(num, sizeof(num), "%d", cfg.led_ring_r); config_persist_key("led_ring_r", num);
+        snprintf(num, sizeof(num), "%d", cfg.led_ring_g); config_persist_key("led_ring_g", num);
+        snprintf(num, sizeof(num), "%d", cfg.led_ring_b); config_persist_key("led_ring_b", num);
+    }
+    if (has_effect && effect)
+        config_persist_key("led_ring_effect", cfg.led_ring_effect);
 }
 
 int sat_night_mode(void) { return cfg.led_night_mode; }
@@ -1687,11 +1724,12 @@ void sat_set_night_mode(int on)
     cfg.led_night_mode = on ? 1 : 0;
     if (cfg.led_night_mode)
         led_preview[0] = 0;
-    config_persist_key("led_night_mode", cfg.led_night_mode ? "1" : "0");
     logi("led: night mode %s", cfg.led_night_mode ? "ON (ring dark)" : "OFF");
     led_update();
     api_light_state();
     api_config_states();
+    publish_web_snapshot();
+    config_persist_key("led_night_mode", cfg.led_night_mode ? "1" : "0");
 }
 
 int sat_led_brightness(void) { return cfg.led_brightness; }
@@ -1702,11 +1740,12 @@ void sat_set_led_brightness(int pct)
     if (pct > 100) pct = 100;
     cfg.led_brightness = pct;
     lp5523_apply_brightness(pct);
+    api_light_state();
+    api_config_states();
+    publish_web_snapshot();
     char num[16];
     snprintf(num, sizeof(num), "%d", pct);
     config_persist_key("led_brightness", num);
-    api_light_state();
-    api_config_states();
 }
 
 void sat_set_mic_gain(int db)
@@ -2537,8 +2576,18 @@ int main(int argc, char **argv)
             on_deadline();
         if (led_rgb_apply_at && now >= led_rgb_apply_at) {
             led_rgb_apply_at = 0;
-            if (led_solid_active && !cfg.led_night_mode && !ringing)
+            if (led_solid_active && state == ST_IDLE && !cfg.led_night_mode && !ringing) {
+                lp5523_stop_engines();
                 lp5523_apply_rgb(cfg.led_ring_r, cfg.led_ring_g, cfg.led_ring_b);
+                if (led_rgb_reapply_left > 1) {
+                    led_rgb_reapply_left--;
+                    led_rgb_apply_at = now + (led_rgb_reapply_left == 2 ? 300 : 450);
+                } else {
+                    led_rgb_reapply_left = 0;
+                }
+            } else {
+                led_rgb_reapply_left = 0;
+            }
         }
         if (ringing && now >= ring_until)
             ring_stop();
@@ -2560,6 +2609,10 @@ int main(int argc, char **argv)
             api_housekeeping();
             ota_tick(now);
             alarms_tick();
+            if (led_solid_active && state == ST_IDLE && !ringing && !cfg.led_night_mode &&
+                !led_preview[0] && !(mic_muted && cfg.led_muted[0])) {
+                lp5523_apply_rgb(cfg.led_ring_r, cfg.led_ring_g, cfg.led_ring_b);
+            }
             publish_web_snapshot();
         }
         if (model_check_at && now >= model_check_at && state == ST_IDLE)
