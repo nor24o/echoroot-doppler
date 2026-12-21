@@ -9,6 +9,7 @@
  * SPEAKING   response or announcement is playing
  */
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -159,6 +160,7 @@ static char alarm_led_override[48];
 static uint64_t led_rgb_apply_at;    /* deferred solid RGB write after ledd settles */
 static int led_rgb_reapply_left;     /* staggered re-apply count to outlast ledd fade-out */
 static int led_solid_active;
+static int ledd_paused;
 static void publish_web_snapshot(void);
 static char config_path_active[160] = "/etc/echo-satellite.conf";
 static uint64_t start_mono_ms;
@@ -902,6 +904,52 @@ static void lp5523_apply_rgb(int r, int g, int b)
     }
 }
 
+static pid_t find_ledd_pid(void)
+{
+    DIR *d = opendir("/proc");
+    if (!d)
+        return -1;
+    struct dirent *de;
+    pid_t found = -1;
+    while ((de = readdir(d))) {
+        if (!isdigit((unsigned char)de->d_name[0]))
+            continue;
+        char path[64], comm[32] = "";
+        snprintf(path, sizeof(path), "/proc/%.16s/comm", de->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f)
+            continue;
+        if (fgets(comm, sizeof(comm), f)) {
+            char *nl = strchr(comm, '\n');
+            if (nl) *nl = 0;
+            if (!strcmp(comm, "ledd"))
+                found = (pid_t)atoi(de->d_name);
+        }
+        fclose(f);
+        if (found > 1)
+            break;
+    }
+    closedir(d);
+    return found;
+}
+
+static void ledd_set_paused(int pause)
+{
+    int want = pause ? 1 : 0;
+    if (want == ledd_paused)
+        return;
+    pid_t pid = find_ledd_pid();
+    if (pid > 1) {
+        if (kill(pid, want ? SIGSTOP : SIGCONT) == 0) {
+            ledd_paused = want;
+            if (want)
+                usleep(10000); /* allow any in-flight I2C write to settle */
+        }
+    } else if (!want) {
+        ledd_paused = 0;
+    }
+}
+
 static void lp5523_stop_engines(void)
 {
     for (int addr = 2; addr <= 5; addr++) {
@@ -953,15 +1001,13 @@ static void led_update(void)
         char tag[48];
         snprintf(tag, sizeof(tag), "rgb:#%02x%02x%02x", cfg.led_ring_r, cfg.led_ring_g, cfg.led_ring_b);
         if (!led_solid_active) {
-            bus_set_str(SVC_LEDD, "Pattern", "off");
+            ledd_set_paused(1);
             led_solid_active = 1;
         }
         lp5523_stop_engines();
         lp5523_apply_rgb(cfg.led_ring_r, cfg.led_ring_g, cfg.led_ring_b);
-        /* Re-apply at +150ms, +450ms, +900ms so any in-flight ledd fade-out
-         * (typically 250-600ms) can never overwrite our chosen solid color. */
-        led_rgb_reapply_left = 3;
-        led_rgb_apply_at = now_ms() + 150;
+        led_rgb_reapply_left = 0;
+        led_rgb_apply_at = 0;
         strcopy(led_current, sizeof(led_current), tag);
         return;
     }
@@ -970,6 +1016,8 @@ static void led_update(void)
     led_solid_active = 0;
     led_rgb_apply_at = 0;
     led_rgb_reapply_left = 0;
+    if (ledd_paused)
+        ledd_set_paused(0);
     if (!p || !*p)
         return;
     if (!was_solid && !strcmp(p, led_current))
@@ -1852,7 +1900,7 @@ void sat_ble_set_enabled(int on)
     config_persist_key("ble_proxy", cfg.ble_proxy ? "1" : "0");
 }
 
-int sat_ble_enabled(void) { return cfg.ble_proxy ? 1 : 0; }
+int sat_ble_enabled(void) { return cfg.ble_proxy && ble_proxy_supported(); }
 int sat_ble_state(void) { return ble_proxy_state(); }
 int sat_ble_mode(void) { return ble_proxy_mode(); }
 const char *sat_ble_mac(void) { return ble_proxy_mac(); }
@@ -2225,7 +2273,8 @@ static void publish_web_snapshot(void)
     s.captive_portal_timeout_s = cfg.captive_portal_timeout_s;
     s.portal_active = portal_active();
     strcopy(s.portal_ssid, sizeof(s.portal_ssid), portal_ssid());
-    s.ble_proxy_enabled = cfg.ble_proxy;
+    s.ble_proxy_enabled = cfg.ble_proxy && ble_proxy_supported();
+    s.ble_proxy_supported = ble_proxy_supported();
     s.ble_proxy_state = ble_proxy_state();
     s.ble_proxy_mode = ble_proxy_mode();
     s.ble_proxy_advs = ble_proxy_adv_count();
@@ -2731,6 +2780,7 @@ int main(int argc, char **argv)
         state_save();
     player_stop();
     led_solid_active = 0;
+    ledd_set_paused(0);
     strcopy(led_current, sizeof(led_current), "");
     lp5523_apply_rgb(0, 0, 0);
     if (cfg.led_idle[0])

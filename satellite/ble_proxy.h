@@ -45,6 +45,7 @@ void ble_proxy_set_enabled(int on);
 void ble_proxy_set_subscribed(int subscribed);
 void ble_proxy_set_mode(int mode);      /* BLE_SCANNER_PASSIVE or ACTIVE */
 
+int  ble_proxy_supported(void);         /* 1 if hci0 supports BT 4.0+ LE, 0 if Classic-only */
 int  ble_proxy_state(void);
 int  ble_proxy_mode(void);
 unsigned long ble_proxy_adv_count(void);

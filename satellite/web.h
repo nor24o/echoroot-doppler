@@ -101,6 +101,7 @@ struct web_snapshot {
     int portal_active;
     char portal_ssid[36];
     int ble_proxy_enabled;
+    int ble_proxy_supported;
     int ble_proxy_state;
     int ble_proxy_mode;
     unsigned long ble_proxy_advs;

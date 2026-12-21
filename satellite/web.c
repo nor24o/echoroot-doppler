@@ -743,7 +743,7 @@ static void handle_status(int fd)
              "\"sys_time\":\"%s\",\"uptime_s\":%ld,"
              "\"captive_portal\":%s,\"captive_portal_timeout_s\":%d,"
              "\"portal_active\":%s,\"portal_ssid\":\"%s\","
-             "\"ble_proxy\":{\"enabled\":%s,\"state\":%d,\"mode\":%d,\"advs\":%lu,\"mac\":\"%s\"},"
+             "\"ble_proxy\":{\"enabled\":%s,\"supported\":%s,\"state\":%d,\"mode\":%d,\"advs\":%lu,\"mac\":\"%s\"},"
              "\"ota\":{\"checked\":%s,\"checking\":%s,\"in_progress\":%s,"
              "\"progress\":%.0f,\"update_available\":%s,\"trial_active\":%s,"
              "\"current_version\":\"%s\",\"latest_version\":\"%s\","
@@ -772,7 +772,8 @@ static void handle_status(int fd)
              e_time, s.uptime_s,
              s.captive_portal ? "true" : "false", s.captive_portal_timeout_s,
              s.portal_active ? "true" : "false", e_pssid,
-             s.ble_proxy_enabled ? "true" : "false", s.ble_proxy_state, s.ble_proxy_mode,
+             s.ble_proxy_enabled ? "true" : "false", s.ble_proxy_supported ? "true" : "false",
+             s.ble_proxy_state, s.ble_proxy_mode,
              s.ble_proxy_advs, s.ble_proxy_mac,
              o.checked ? "true" : "false", o.checking ? "true" : "false",
              o.in_progress ? "true" : "false", (double)o.progress,
@@ -1031,7 +1032,7 @@ static const char INDEX_HTML[] =
 "btnPortal.textContent=S.portal_active?'Stop Setup AP':'Start Setup AP';"
 "setIfIdle(cfgPortal,S.captive_portal?'1':'0');setIfIdle(cfgPortalSec,S.captive_portal_timeout_s||90);"
 "const bp=S.ble_proxy||{};const stN=['Idle','Starting','Running','Failed','Stopping','Stopped'];"
-"kvBle.textContent=!bp.enabled?'Disabled':((stN[bp.state]||'Unknown')+' · '+(bp.advs||0)+' pkts ('+(bp.mac||'-')+')');"
+"kvBle.textContent=bp.supported===false?'Unavailable (BT 3.0 Classic only)':(!bp.enabled?'Disabled':((stN[bp.state]||'Unknown')+' · '+(bp.advs||0)+' pkts ('+(bp.mac||'-')+')'));"
 "btnBle.textContent='BLE Proxy: '+(bp.enabled?'ON':'OFF');btnBle.className=bp.enabled?'pri':'';"
 "btnBleMode.textContent='BLE Scan: '+(bp.mode?'Active':'Passive');"
 "hdrTrial.style.display=S.ota.trial_active?'inline-block':'none';"

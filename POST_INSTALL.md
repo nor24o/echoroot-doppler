@@ -144,7 +144,10 @@ Verified live behavior on `SK705DI` + HA `2026.9.0`:
 
 ## 5. Hardware FAQ
 
-- **Does the Echo 1st Gen (`SK705DI`) have a built-in Zigbee radio?**
-  No. `SK705DI` only has a Wi-Fi + Bluetooth combo chip (`AR6004/QCA6234`); built-in Zigbee hubs were only introduced on later Echo Plus / Echo 4th Gen models. However, any Zigbee device connected to your Home Assistant (via ZHA or Zigbee2MQTT) can be controlled by voice through the Echo.
+- **Does the Echo 1st Gen (`SK705DI`) have a built-in Zigbee radio or BLE 4.0 (Bluetooth Proxy)?**
+  - **Zigbee:** No (`AR6004` Wi-Fi + `AR3002` BT only; built-in Zigbee hubs started on Echo Plus / Echo 4th Gen). You can still control HA Zigbee devices by voice.
+  - **Bluetooth Proxy (BLE):** Verified directly on `hci0` hardware: `SK705DI`'s Qualcomm/Atheros `AR3002` (`hci_version = 5`, firmware `ar3k/1020200`) is **Classic Bluetooth 3.0 + HS only** and returns `0x01 Unknown HCI Command` for all BLE (`OGF 0x08`) opcodes. Classic Bluetooth A2DP speaker streaming works great, while `echo-satellite` automatically detects `hci_version < 6` and disables the BLE Proxy cleanly.
+- **Does it have a Wi-Fi captive portal if I move networks?**
+  Yes (`v0.4.0+`)! If `wlan0` has no IPv4 address for 90 seconds — or if you press the top **Action button 5× rapidly** (or click **Start Setup AP** in the Web UI) — the Echo broadcasts an open **`Echo-Setup-XXXX`** hotspot on `192.168.4.1` with automatic captive portal pop-up (`dnsmasq` + `iptables` `80 → 8080`). It also auto-retries saved Wi-Fi after 10 minutes so a router reboot never traps it in setup mode.
 - **Can I keep the classic Home Assistant Overview dashboard after updating to HA `2026.9.0`?**
   Yes — go to **Settings → Dashboards → Add dashboard → Overview (Legacy)**, then use its overflow menu to click **Set as default**.
