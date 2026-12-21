@@ -15,7 +15,7 @@ Copy `uImage-1bit` onto the SD card's FAT32 partition 1 (`mmc 0:1`), connect ove
 
 ```sh
 fatload mmc 0:1 0x82000000 uImage-1bit
-setenv bootargs console=ttyO2,115200n8 root=/dev/mmcblk0p3 ro rootfstype=ext3 rootwait init=/bin/sh
+setenv bootargs console=ttyO0,115200n8 root=/dev/mmcblk0p3 ro rootfstype=ext3 rootwait mem=200M@0x80000000 mpurate=1000 earlyprintk init=/bin/sh
 bootm 0x82000000
 ```
 

@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAT_VERSION "0.5.0"
+#define SAT_VERSION "0.5.1"
 #define ESPHOME_VERSION "2026.11.0"   /* release line of the api.proto we follow */
 
 /* ---- util.c ----------------------------------------------------------- */
@@ -28,8 +28,9 @@ void strcopy(char *dst, size_t cap, const char *src);
 /* ---- config ----------------------------------------------------------- */
 
 struct config {
-    char name[32];             /* ESPHome node name (hostname style) */
+    char name[32];             /* ESPHome unique node name (e.g. echo-39d2) */
     char name_file[128];       /* persisted automatically chosen name */
+    char alias[64];            /* optional user alias (display name & .local hostname) */
     int friendly_name_explicit;
     char friendly_name[121];
     char iface[16];            /* interface whose MAC identifies the device */
@@ -207,6 +208,8 @@ struct ble_adv;
 void api_ble_advertisements(const struct ble_adv *advs, int n);
 void api_ble_scanner_state(void);
 void api_bt_presence_states(void);
+int  api_ip_in_cidr(const char *ip, const char *cidr);
+int  api_host_matches_allow(const char *peer_ip, const char *allow_list);
 
 /* ---- main.c: callbacks into the state machine -------------------------- */
 

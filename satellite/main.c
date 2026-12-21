@@ -44,6 +44,7 @@ struct config cfg = {
     .friendly_name = "Echo",
     .iface = "wlan0",
     .port = 6053,
+    .mdns_file = "/etc/avahi/services/echo-satellite.service",
     .mic_shm = "/BMicsOut.shm",
     .pulse_sink = "lab126-sink",
     .tts_rate = 48000,
@@ -279,7 +280,7 @@ static const struct {
     void *ptr;
     size_t cap;
 } options[] = {
-    S(name), S(name_file), S(friendly_name), S(iface), S(mac), I(port), S(allow), S(mdns_file),
+    S(name), S(name_file), S(alias), S(friendly_name), S(iface), S(mac), I(port), S(allow), S(mdns_file),
     S(mic_shm), S(pulse_server), S(pulse_sink), I(tts_rate), I(tls_insecure),
     S(locale), S(wake_word), S(state_file), S(model_dir), S(asr_restart_cmd), I(asr_runtime_switch),
     I(mic_gain_db), I(noise_suppression), I(auto_gain), { "volume_multiplier", T_DBL, &cfg.volume_multiplier, 0 },
@@ -577,10 +578,92 @@ static void write_name_claim(void)
 
 static void friendly_name_from_name(void)
 {
-    if (cfg.friendly_name_explicit || !cfg.name[0])
+    if (cfg.friendly_name_explicit)
+        return;
+    if (cfg.alias[0]) {
+        strcopy(cfg.friendly_name, sizeof(cfg.friendly_name), cfg.alias);
+        return;
+    }
+    if (!cfg.name[0])
         return;
     strcopy(cfg.friendly_name, sizeof(cfg.friendly_name), cfg.name);
     cfg.friendly_name[0] = (char)toupper((unsigned char)cfg.friendly_name[0]);
+}
+
+static void effective_hostname(char *out, size_t cap)
+{
+    if (cfg.alias[0] && web_sanitize_hostname(cfg.alias, out, cap))
+        return;
+    if (cfg.name[0] && web_sanitize_hostname(cfg.name, out, cap))
+        return;
+    strcopy(out, cap, "echo");
+}
+
+static void write_file_if_changed(const char *path, const char *content)
+{
+    char have[512] = "";
+    FILE *f = fopen(path, "r");
+    if (f) {
+        size_t n = fread(have, 1, sizeof(have) - 1, f);
+        have[n] = 0;
+        fclose(f);
+        if (!strcmp(have, content))
+            return;
+    }
+    char tmp[192];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    f = fopen(tmp, "w");
+    if (!f)
+        return;
+    fputs(content, f);
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+    chmod(tmp, 0644);
+    if (rename(tmp, path) < 0)
+        unlink(tmp);
+}
+
+static void sync_system_hostname(void)
+{
+    char host[32];
+    effective_hostname(host, sizeof(host));
+    if (!host[0])
+        return;
+
+    if (sethostname(host, strlen(host)) < 0)
+        logd("hostname: sethostname(%s): %s", host, strerror(errno));
+
+    if (access("/etc/hostname", W_OK) == 0) {
+        char hbuf[40];
+        snprintf(hbuf, sizeof(hbuf), "%s\n", host);
+        write_file_if_changed("/etc/hostname", hbuf);
+    }
+    if (access("/etc/hosts", W_OK) == 0) {
+        char hosts_buf[256];
+        snprintf(hosts_buf, sizeof(hosts_buf),
+                 "127.0.0.1\tlocalhost\n127.0.1.1\t%s\n", host);
+        write_file_if_changed("/etc/hosts", hosts_buf);
+    }
+
+    if (access("/usr/bin/avahi-set-host-name", X_OK) == 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) {
+                dup2(dn, 0);
+                dup2(dn, 1);
+                dup2(dn, 2);
+                if (dn > 2)
+                    close(dn);
+            }
+            execl("/usr/bin/avahi-set-host-name", "avahi-set-host-name", host, (char *)NULL);
+            _exit(127);
+        }
+        if (pid > 0)
+            waitpid(pid, NULL, 0);
+    }
+    logi("hostname: system & mDNS host set to %s.local (id=%s)", host, cfg.name);
 }
 
 static int self_mac(char *out, size_t cap)
@@ -631,24 +714,28 @@ static uint64_t random_u64(void)
 static void pick_free_name(const struct mdns_peer *peers, int n, const char *preferred,
                            char *out, size_t cap)
 {
-    char me[16];
+    char me[16], base[32];
     self_mac(me, sizeof(me));
     if (preferred && *preferred && !name_used_by_other(preferred, peers, n, me, NULL, 0)) {
         strcopy(out, cap, preferred);
         return;
     }
+    /* Prefer deterministic unique MAC-derived name (e.g. echo-39d2) so multiple
+     * Echos never collide or shuffle names depending on boot order. */
+    fallback_name(base, sizeof(base));
+    if (!name_used_by_other(base, peers, n, me, NULL, 0)) {
+        strcopy(out, cap, base);
+        return;
+    }
     char cand[32];
-    for (int i = 1; i < 1000; i++) {
-        if (i == 1)
-            strcopy(cand, sizeof(cand), "echo");
-        else
-            snprintf(cand, sizeof(cand), "echo%d", i);
+    for (int i = 2; i < 1000; i++) {
+        snprintf(cand, sizeof(cand), "%.24s-%d", base, i);
         if (!name_used_by_other(cand, peers, n, me, NULL, 0)) {
             strcopy(out, cap, cand);
             return;
         }
     }
-    fallback_name(out, cap);
+    strcopy(out, cap, base);
 }
 
 /* Explicit name wins; else persisted name; else lowest free echo/echo2/...
@@ -2218,6 +2305,12 @@ static void publish_web_snapshot(void)
     struct web_snapshot s;
     memset(&s, 0, sizeof(s));
     strcopy(s.name, sizeof(s.name), cfg.name);
+    strcopy(s.alias, sizeof(s.alias), cfg.alias);
+    {
+        char h[32];
+        effective_hostname(h, sizeof(h));
+        snprintf(s.mdns_host, sizeof(s.mdns_host), "%s.local", h);
+    }
     strcopy(s.friendly_name, sizeof(s.friendly_name), cfg.friendly_name);
     strcopy(s.mac, sizeof(s.mac), cfg.mac);
     strcopy(s.version, sizeof(s.version), SAT_VERSION);
@@ -2408,10 +2501,20 @@ static void handle_web_cmd(const struct web_cmd *c)
         if (!strcmp(k, "allow")) {
             strcopy(cfg.allow, sizeof(cfg.allow), val);
             config_persist_key("allow", cfg.allow);
+        } else if (!strcmp(k, "alias")) {
+            strcopy(cfg.alias, sizeof(cfg.alias), val);
+            config_persist_key("alias", cfg.alias);
+            cfg.friendly_name_explicit = 0;
+            friendly_name_from_name();
+            config_persist_key("friendly_name", cfg.friendly_name);
+            sync_system_hostname();
+            bus_bluez_set_name(cfg.friendly_name);
+            mdns_publish();
         } else if (!strcmp(k, "friendly_name")) {
             strcopy(cfg.friendly_name, sizeof(cfg.friendly_name), val);
             cfg.friendly_name_explicit = 1;
             config_persist_key("friendly_name", cfg.friendly_name);
+            bus_bluez_set_name(cfg.friendly_name);
             mdns_publish();
         } else if (!strcmp(k, "mic_gain_db")) {
             sat_set_mic_gain(atoi(val));
@@ -2625,7 +2728,8 @@ int main(int argc, char **argv)
     }
     if (bus_init() < 0 || api_init() < 0)
         return 1;
-    bus_bluez_set_name(cfg.name);
+    sync_system_hostname();
+    bus_bluez_set_name(cfg.friendly_name[0] ? cfg.friendly_name : cfg.name);
     mdns_publish();
     int player_fd = player_init();
     if (player_fd < 0) {

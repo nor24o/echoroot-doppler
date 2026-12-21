@@ -10,8 +10,10 @@
  * Frame: 0x00, varint payload length, varint message type, payload.
  */
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -19,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "sat.h"
@@ -1238,18 +1241,213 @@ static void conn_read(struct conn *c)
     }
 }
 
-/* The API is unauthenticated, and whoever connects can open the microphone. */
+/* Check if an IPv4 string matches an IPv4 CIDR token like "192.168.1.0/24". */
+int api_ip_in_cidr(const char *ip, const char *cidr)
+{
+    if (!ip || !cidr)
+        return 0;
+    const char *slash = strchr(cidr, '/');
+    if (!slash || slash == cidr)
+        return 0;
+    size_t nlen = (size_t)(slash - cidr);
+    if (nlen >= 48)
+        return 0;
+    char net[48];
+    memcpy(net, cidr, nlen);
+    net[nlen] = 0;
+
+    char *end = NULL;
+    long prefix = strtol(slash + 1, &end, 10);
+    if (!end || *end != '\0' || end == slash + 1 || prefix < 0 || prefix > 32)
+        return 0;
+
+    struct in_addr ip_a, net_a;
+    if (inet_pton(AF_INET, ip, &ip_a) != 1 || inet_pton(AF_INET, net, &net_a) != 1)
+        return 0;
+    uint32_t mask = prefix == 0 ? 0u : (0xFFFFFFFFu << (32 - prefix));
+    return (ntohl(ip_a.s_addr) & mask) == (ntohl(net_a.s_addr) & mask);
+}
+
+#define ALLOW_CACHE_MAX 16
+#define ALLOW_CACHE_TTL_MS 60000ULL
+
+struct allow_cache_entry {
+    char host[128];
+    char ip[48];
+    uint64_t ts;
+};
+static struct allow_cache_entry allow_cache[ALLOW_CACHE_MAX];
+
+static int ends_with_local(const char *s)
+{
+    size_t n = strlen(s);
+    return n > 6 && strcasecmp(s + n - 6, ".local") == 0;
+}
+
+static int resolve_avahi_ipv4(const char *hostname, char *out, size_t cap)
+{
+    const char *bin = "/usr/bin/avahi-resolve-host-name";
+    if (access(bin, X_OK) != 0)
+        return -1;
+    int pfd[2];
+    if (pipe(pfd) < 0)
+        return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], 1);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, 0);
+            dup2(devnull, 2);
+            if (devnull > 2)
+                close(devnull);
+        }
+        close(pfd[1]);
+        execl(bin, "avahi-resolve-host-name", "-4", hostname, (char *)NULL);
+        _exit(127);
+    }
+    close(pfd[1]);
+    char buf[256] = "";
+    ssize_t n = read(pfd[0], buf, sizeof(buf) - 1);
+    close(pfd[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (n <= 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+        return -1;
+    buf[n] = 0;
+    /* Output format: "homeassistant.local\t192.168.1.13\n" */
+    char *p = buf;
+    while (*p && !isspace((unsigned char)*p))
+        p++;
+    while (*p && isspace((unsigned char)*p))
+        p++;
+    char *e = p;
+    while (*e && !isspace((unsigned char)*e))
+        e++;
+    *e = 0;
+    struct in_addr tmp;
+    if (inet_pton(AF_INET, p, &tmp) != 1)
+        return -1;
+    strcopy(out, cap, p);
+    return 0;
+}
+
+static int hostname_matches_ip(const char *hostname, const char *peer_ip)
+{
+    if (!hostname || !*hostname || strlen(hostname) >= sizeof(allow_cache[0].host))
+        return 0;
+    /* Only resolve tokens that look like hostnames (contain a letter) */
+    int has_alpha = 0;
+    for (const char *p = hostname; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (isalpha(ch))
+            has_alpha = 1;
+        else if (!(isdigit(ch) || ch == '.' || ch == '-'))
+            return 0;
+    }
+    if (!has_alpha)
+        return 0;
+
+    uint64_t now = now_ms();
+    int free_slot = 0;
+    uint64_t oldest_ts = UINT64_MAX;
+    for (int i = 0; i < ALLOW_CACHE_MAX; i++) {
+        if (allow_cache[i].host[0] && !strcasecmp(allow_cache[i].host, hostname)) {
+            if (now - allow_cache[i].ts < ALLOW_CACHE_TTL_MS) {
+                if (allow_cache[i].ip[0] && !strcmp(allow_cache[i].ip, peer_ip))
+                    return 1;
+                /* If peer doesn't match cached IP, only return 0 when cache is fresh (<5s)
+                 * so a DHCP change on the HA host recovers promptly. */
+                if (now - allow_cache[i].ts < 5000ULL)
+                    return 0;
+            }
+            free_slot = i;
+            break;
+        }
+        if (allow_cache[i].ts < oldest_ts) {
+            oldest_ts = allow_cache[i].ts;
+            free_slot = i;
+        }
+    }
+
+    char resolved[48] = "";
+    int matched = 0;
+
+    /* For .local mDNS names, prefer avahi-resolve-host-name (Echo glibc lacks nss-mdns) */
+    if (ends_with_local(hostname) && resolve_avahi_ipv4(hostname, resolved, sizeof(resolved)) == 0) {
+        if (!strcmp(resolved, peer_ip))
+            matched = 1;
+    }
+
+    if (!matched) {
+        struct addrinfo hints, *res = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(hostname, NULL, &hints, &res) == 0 && res) {
+            for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+                char addr[48] = "";
+                if (ai->ai_family == AF_INET) {
+                    struct sockaddr_in *a4 = (struct sockaddr_in *)ai->ai_addr;
+                    inet_ntop(AF_INET, &a4->sin_addr, addr, sizeof(addr));
+                } else if (ai->ai_family == AF_INET6) {
+                    struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)ai->ai_addr;
+                    inet_ntop(AF_INET6, &a6->sin6_addr, addr, sizeof(addr));
+                    if (!strncmp(addr, "::ffff:", 7))
+                        memmove(addr, addr + 7, strlen(addr + 7) + 1);
+                }
+                if (addr[0]) {
+                    if (!resolved[0])
+                        strcopy(resolved, sizeof(resolved), addr);
+                    if (!strcmp(addr, peer_ip)) {
+                        strcopy(resolved, sizeof(resolved), addr);
+                        matched = 1;
+                        break;
+                    }
+                }
+            }
+            freeaddrinfo(res);
+        }
+    }
+
+    strcopy(allow_cache[free_slot].host, sizeof(allow_cache[free_slot].host), hostname);
+    strcopy(allow_cache[free_slot].ip, sizeof(allow_cache[free_slot].ip), resolved);
+    allow_cache[free_slot].ts = now;
+    return matched;
+}
+
+/* The API is unauthenticated, and whoever connects can open the microphone.
+ * allow_list accepts comma/space-separated exact IPs, IPv4 CIDRs (e.g.
+ * 192.168.1.0/24), DNS/mDNS hostnames (e.g. homeassistant.local), or "*". */
+int api_host_matches_allow(const char *peer_ip, const char *allow_list)
+{
+    if (!allow_list || !allow_list[0])
+        return 1;
+    if (!peer_ip || !peer_ip[0])
+        return 0;
+
+    char list[256], *save = NULL;
+    strcopy(list, sizeof(list), allow_list);
+    for (char *t = strtok_r(list, ", \t", &save); t; t = strtok_r(NULL, ", \t", &save)) {
+        if (!strcmp(t, "*") || !strcmp(t, peer_ip))
+            return 1;
+        if (strchr(t, '/') && api_ip_in_cidr(peer_ip, t))
+            return 1;
+        if (hostname_matches_ip(t, peer_ip))
+            return 1;
+    }
+    return 0;
+}
+
 static int allowed(const char *host)
 {
-    char list[sizeof(cfg.allow)], *save = NULL;
-
-    if (!cfg.allow[0])
-        return 1;
-    strcopy(list, sizeof(list), cfg.allow);
-    for (char *t = strtok_r(list, ", \t", &save); t; t = strtok_r(NULL, ", \t", &save))
-        if (!strcmp(t, host))
-            return 1;
-    return 0;
+    return api_host_matches_allow(host, cfg.allow);
 }
 
 static void accept_client(void)

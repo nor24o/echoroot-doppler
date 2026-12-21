@@ -772,6 +772,45 @@ static void test_bt_presence(void)
     unlink(path);
 }
 
+static void test_hostname_alias_and_allow(void)
+{
+    printf("[test] Hostname sanitizer, alias & hostname/CIDR allow list...\n");
+
+    char host[32];
+    assert(web_sanitize_hostname("Living Room!", host, sizeof(host)) == 1);
+    assert(strcmp(host, "living-room") == 0);
+    assert(web_sanitize_hostname("  Kitchen__Echo #2  ", host, sizeof(host)) == 1);
+    assert(strcmp(host, "kitchen-echo-2") == 0);
+    assert(web_sanitize_hostname("Echo-39D2", host, sizeof(host)) == 1);
+    assert(strcmp(host, "echo-39d2") == 0);
+    assert(web_sanitize_hostname("!!!", host, sizeof(host)) == 0);
+    assert(web_sanitize_hostname("", host, sizeof(host)) == 0);
+
+    assert(web_valid_host_token("homeassistant.local, 192.168.1.0/24") == 1);
+    assert(web_valid_host_token("*") == 1);
+    assert(web_valid_host_token("192.168.1.13;rm -rf /") == 0);
+    assert(web_valid_host_token("$(whoami)") == 0);
+
+    assert(api_ip_in_cidr("192.168.1.13", "192.168.1.0/24") == 1);
+    assert(api_ip_in_cidr("192.168.2.13", "192.168.1.0/24") == 0);
+    assert(api_ip_in_cidr("10.0.5.99", "10.0.0.0/16") == 1);
+    assert(api_ip_in_cidr("192.168.1.13", "192.168.1.13/32") == 1);
+    assert(api_ip_in_cidr("192.168.1.14", "192.168.1.13/32") == 0);
+    assert(api_ip_in_cidr("1.2.3.4", "0.0.0.0/0") == 1);
+    assert(api_ip_in_cidr("192.168.1.13", "192.168.1.0/33") == 0);
+    assert(api_ip_in_cidr("192.168.1.13", "192.168.1.0/-1") == 0);
+    assert(api_ip_in_cidr("notanip", "192.168.1.0/24") == 0);
+
+    assert(api_host_matches_allow("192.168.1.50", "") == 1);
+    assert(api_host_matches_allow("192.168.1.50", "*") == 1);
+    assert(api_host_matches_allow("192.168.1.13", "192.168.1.13") == 1);
+    assert(api_host_matches_allow("192.168.1.14", "192.168.1.13") == 0);
+    assert(api_host_matches_allow("192.168.1.42", "10.0.0.1, 192.168.1.0/24") == 1);
+    assert(api_host_matches_allow("172.16.0.1", "10.0.0.1, 192.168.1.0/24") == 0);
+    assert(api_host_matches_allow("127.0.0.1", "localhost") == 1);
+    assert(api_host_matches_allow("192.0.2.99", "localhost") == 0);
+}
+
 int main(void)
 {
     test_ota_helpers();
@@ -781,6 +820,7 @@ int main(void)
     test_esphome_update_and_room_entity();
     test_portal_and_ble_proxy();
     test_bt_presence();
+    test_hostname_alias_and_allow();
     printf("ALL UNIT & INTEGRATION TESTS PASSED!\n");
     return 0;
 }

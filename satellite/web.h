@@ -53,6 +53,8 @@ struct web_cmd {
 
 struct web_snapshot {
     char name[32];
+    char alias[64];
+    char mdns_host[64];
     char friendly_name[121];
     char mac[18];
     char version[32];
@@ -127,5 +129,6 @@ int  web_url_decode(const char *src, char *dst, size_t cap);
 int  web_form_get(const char *body, const char *key, char *dst, size_t cap);
 int  web_valid_host_token(const char *s);
 int  web_valid_pattern_name(const char *s);
+int  web_sanitize_hostname(const char *in, char *out, size_t cap);
 
 #endif

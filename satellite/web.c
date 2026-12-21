@@ -147,14 +147,36 @@ int web_form_get(const char *body, const char *key, char *dst, size_t cap)
 
 int web_valid_host_token(const char *s)
 {
-    if (!s || !*s || strlen(s) > 120)
+    if (!s || !*s || strlen(s) > 250)
         return 0;
     for (const char *p = s; *p; p++) {
         unsigned char c = (unsigned char)*p;
-        if (!(isalnum(c) || c == '.' || c == '-' || c == '_' || c == ':' || c == ',' || c == ' '))
+        if (!(isalnum(c) || c == '.' || c == '-' || c == '_' || c == ':' || c == '/' || c == '*' || c == ',' || c == ' '))
             return 0;
     }
     return 1;
+}
+
+int web_sanitize_hostname(const char *in, char *out, size_t cap)
+{
+    if (!in || !out || cap < 2)
+        return 0;
+    size_t n = 0;
+    int last_dash = 1;
+    for (const char *p = in; *p && n + 1 < cap && n < 31; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (isalnum(c)) {
+            out[n++] = (char)tolower(c);
+            last_dash = 0;
+        } else if (!last_dash) {
+            out[n++] = '-';
+            last_dash = 1;
+        }
+    }
+    while (n > 0 && out[n - 1] == '-')
+        n--;
+    out[n] = 0;
+    return n > 0 ? 1 : 0;
 }
 
 int web_valid_pattern_name(const char *s)
@@ -329,6 +351,39 @@ static int write_wifi_config(const char *ssid, const char *psk)
     if (rename(tmp, path) < 0) {
         unlink(tmp);
         return -1;
+    }
+
+    /* Ensure /etc/network/interfaces brings up wlan0 on boot (fresh Buildroot
+     * rootfs images only define loopback until Wi-Fi is configured). */
+    if (access("/etc/network/interfaces", W_OK) == 0) {
+        char ibuf[1024] = "";
+        FILE *fi = fopen("/etc/network/interfaces", "r");
+        if (fi) {
+            size_t in = fread(ibuf, 1, sizeof(ibuf) - 1, fi);
+            ibuf[in] = 0;
+            fclose(fi);
+        }
+        if (!strstr(ibuf, cfg.iface)) {
+            const char *itmp = "/etc/network/interfaces.tmp";
+            FILE *fo = fopen(itmp, "w");
+            if (fo) {
+                fprintf(fo,
+                        "auto lo\niface lo inet loopback\n\n"
+                        "auto %s\niface %s inet dhcp\n"
+                        "\tudhcpc_opts -t 16\n"
+                        "\tpre-up wpa_supplicant -B -D nl80211 -c %s -i %s\n"
+                        "\tpost-down killall -q wpa_supplicant\n",
+                        cfg.iface, cfg.iface, path, cfg.iface);
+                fflush(fo);
+                fsync(fileno(fo));
+                fclose(fo);
+                chmod(itmp, 0644);
+                if (rename(itmp, "/etc/network/interfaces") < 0)
+                    unlink(itmp);
+                else
+                    logi("web: added %s DHCP stanza to /etc/network/interfaces", cfg.iface);
+            }
+        }
     }
 
     /* Best-effort reload via wpa_cli if present */
@@ -678,7 +733,7 @@ static void handle_status(int fd)
     pthread_mutex_unlock(&snap_lock);
     ota_get_status(&o);
 
-    char e_name[96], e_fname[256], e_allow[512], e_tok[340], e_led[128], e_shost[256];
+    char e_name[96], e_alias[140], e_mdns[140], e_fname[256], e_allow[512], e_tok[340], e_led[128], e_shost[256];
     char e_sum[1024], e_rurl[1024], e_oerr[400], e_eff[128], e_loc[48], e_time[96];
     char e_li[128], e_lw[128], e_ll[128], e_lt[128], e_ls[128], e_le[128], e_ltm[128], e_lm[128], e_lmon[128];
     char e_sw[340], e_sd[340], e_se[340], e_st[340], e_sm[340], e_su[340];
@@ -686,6 +741,8 @@ static void handle_status(int fd)
     web_json_escape(s.portal_ssid, e_pssid, sizeof(e_pssid));
     web_json_escape(s.bt_presence_names, e_btp, sizeof(e_btp));
     web_json_escape(s.name, e_name, sizeof(e_name));
+    web_json_escape(s.alias, e_alias, sizeof(e_alias));
+    web_json_escape(s.mdns_host, e_mdns, sizeof(e_mdns));
     web_json_escape(s.friendly_name, e_fname, sizeof(e_fname));
     web_json_escape(s.allow, e_allow, sizeof(e_allow));
     web_json_escape(s.sendspin_token, e_tok, sizeof(e_tok));
@@ -720,7 +777,7 @@ static void handle_status(int fd)
     }
     snprintf(buf, 16384,
              "{"
-             "\"name\":\"%s\",\"friendly_name\":\"%s\",\"mac\":\"%s\","
+             "\"name\":\"%s\",\"alias\":\"%s\",\"mdns_host\":\"%s\",\"friendly_name\":\"%s\",\"mac\":\"%s\","
              "\"version\":\"%s\",\"state\":\"%s\",\"wake_word\":\"%s\","
              "\"led_current\":\"%s\",\"allow\":\"%s\",\"sendspin_token\":\"%s\","
              "\"volume\":%d,\"speaker_muted\":%s,\"mic_muted\":%s,"
@@ -752,7 +809,7 @@ static void handle_status(int fd)
              "\"current_version\":\"%s\",\"latest_version\":\"%s\","
              "\"summary\":\"%s\",\"release_url\":\"%s\",\"last_error\":\"%s\"}"
              "}",
-             e_name, e_fname, s.mac, s.version, s.state, s.wake_word,
+             e_name, e_alias, e_mdns, e_fname, s.mac, s.version, s.state, s.wake_word,
              e_led, e_allow, e_tok,
              s.volume, s.speaker_muted ? "true" : "false", s.mic_muted ? "true" : "false",
              s.ringing ? "true" : "false", s.ha_connected ? "true" : "false",
@@ -925,6 +982,8 @@ static const char INDEX_HTML[] =
 "<label>Wake Word (offline DSP)</label>"
 "<select id='wwSel' onchange='api(\"/api/wake-word\",\"id=\"+encodeURIComponent(this.value))'>"
 "<option value='alexa'>Alexa</option><option value='computer'>Computer</option><option value='echo'>Echo</option><option value='amazon'>Amazon</option></select>"
+"<div class='kv'><span>Unique ID</span><code id='kvUid'>-</code></div>"
+"<div class='kv'><span>mDNS Hostname</span><code id='kvMdns'>-</code></div>"
 "<div class='kv'><span>MAC</span><span id='kvMac'>-</span></div>"
 "<div class='kv'><span>Current LED</span><span id='kvLed'>-</span></div>"
 "<div class='kv'><span>Bluetooth A2DP</span><span id='kvBt'>-</span></div>"
@@ -1061,7 +1120,8 @@ static const char INDEX_HTML[] =
 "<label>Captive Portal Fallback<select id='cfgPortal'><option value='1'>Auto AP if offline</option><option value='0'>Disabled</option></select></label>"
 "<label>Offline Timeout (s)<input id='cfgPortalSec' type='number' min='15' max='600'></label></div>"
 "<hr style='border:0;border-top:1px solid var(--bd);margin:12px 0'>"
-"<label>Home Assistant Allowed IPs (comma-separated)</label><input id='cfgAllow' type='text'>"
+"<label>Home Assistant Allowed (IP, CIDR, or hostname — e.g. homeassistant.local, 192.168.1.0/24)</label><input id='cfgAllow' type='text' placeholder='homeassistant.local, 192.168.1.0/24'>"
+"<label>Alias (optional — sets display name &amp; .local hostname)</label><input id='cfgAlias' type='text' placeholder='e.g. Kitchen (blank = unique ID)'>"
 "<label>Friendly Name</label><input id='cfgFname' type='text'>"
 "<div class='grid2'>"
 "<label>OTA Auto-Check (hours)<input id='cfgOtaH' type='number' min='0' max='168'></label>"
@@ -1106,7 +1166,7 @@ static const char INDEX_HTML[] =
 "btnSpkMute.textContent=S.speaker_muted?'Unmute Speaker':'Mute Speaker';"
 "btnMicMute.textContent=S.mic_muted?'Unmute Mics (HW)':'Mute Mics (HW)';"
 "btnMicMute.className=S.mic_muted?'danger':'';"
-"wwSel.value=S.wake_word;kvMac.textContent=S.mac;kvLed.textContent=S.led_current||'-';"
+"wwSel.value=S.wake_word;kvUid.textContent=S.name||'-';kvMdns.textContent=S.mdns_host||'-';kvMac.textContent=S.mac;kvLed.textContent=S.led_current||'-';"
 "kvBt.textContent=S.bt_discoverable?'Discoverable':'Idle';"
 "btnRingOn.textContent='Ring: '+(S.led_ring_on?'ON':'OFF');btnRingOn.className=S.led_ring_on?'pri':'';"
 "btnNight.textContent='Night Mode: '+(S.led_night_mode?'ON':'OFF');btnNight.className=S.led_night_mode?'danger':'';"
@@ -1130,7 +1190,7 @@ static const char INDEX_HTML[] =
 "const showAudio=S.room_stream_enabled&&!S.mic_muted;roomPlayerWrap.style.display=showAudio?'block':'none';"
 "if(showAudio&&!roomAudio.src){roomAudio.src='/api/audio/stream.wav'+(tok?'?token='+encodeURIComponent(tok):'');}"
 "if(!showAudio&&roomAudio.src){roomAudio.pause();roomAudio.removeAttribute('src');roomAudio.load();}"
-"setIfIdle(cfgAllow,S.allow||'');setIfIdle(cfgFname,S.friendly_name||'');"
+"setIfIdle(cfgAllow,S.allow||'');setIfIdle(cfgAlias,S.alias||'');setIfIdle(cfgFname,S.friendly_name||'');"
 "if(document.activeElement!==cfgGain){cfgGain.value=S.mic_gain_db;gainVal.textContent=S.mic_gain_db+' dB';}"
 "setIfIdle(cfgEven,S.even_volume?'1':'0');setIfIdle(cfgTts,String(S.tts_rate||48000));"
 "setIfIdle(cfgNs,S.noise_suppression);setIfIdle(cfgAgc,S.auto_gain);"
@@ -1162,7 +1222,7 @@ static const char INDEX_HTML[] =
 "async function saveLedStates(){const q=LS_KEYS.map(k=>`led_${k}=${encodeURIComponent(document.getElementById('ls_'+k).value)}`).join('&');await api('/api/config',q);}"
 "async function saveSounds(){const q=SND_KEYS.map(([k])=>`sound_${k}=${encodeURIComponent(document.getElementById('snd_'+k).value)}`).join('&');await api('/api/config',q);}"
 "async function saveTuning(){const q=`mic_gain_db=${cfgGain.value}&even_volume=${cfgEven.value}&tts_rate=${cfgTts.value}&noise_suppression=${cfgNs.value}&auto_gain=${cfgAgc.value}&volume_multiplier=${cfgVmul.value}&locale=${encodeURIComponent(cfgLoc.value)}&sendspin_duck_gain_db=${cfgDuck.value}&sendspin_output_latency_ms=${cfgLat.value}&start_timeout_ms=${cfgTStart.value}&listen_timeout_ms=${cfgTListen.value}&think_timeout_ms=${cfgTThink.value}&conversation_timeout_s=${cfgTConv.value}&ring_seconds=${cfgTRing.value}`;await api('/api/config',q);}"
-"async function saveCfg(){await api('/api/config',`allow=${encodeURIComponent(cfgAllow.value)}&friendly_name=${encodeURIComponent(cfgFname.value)}&ota_check_hours=${encodeURIComponent(cfgOtaH.value)}&tls_insecure=${encodeURIComponent(cfgTls.value)}&captive_portal=${encodeURIComponent(cfgPortal.value)}&captive_portal_timeout_s=${encodeURIComponent(cfgPortalSec.value)}`);}"
+"async function saveCfg(){await api('/api/config',`allow=${encodeURIComponent(cfgAllow.value)}&alias=${encodeURIComponent(cfgAlias.value)}&friendly_name=${encodeURIComponent(cfgFname.value)}&ota_check_hours=${encodeURIComponent(cfgOtaH.value)}&tls_insecure=${encodeURIComponent(cfgTls.value)}&captive_portal=${encodeURIComponent(cfgPortal.value)}&captive_portal_timeout_s=${encodeURIComponent(cfgPortalSec.value)}`);}"
 "async function loadRawConf(){const r=await fetch('/api/config/raw',{headers:hdrs()});if(!r.ok)return;const d=await r.json();rawConf.value=d.content||'';toast('Loaded '+(d.path||'config'));}"
 "async function saveRawConf(){if(!confirm('Overwrite config file? Restart satellite afterwards to reload all keys.'))return;await api('/api/config/raw','content='+encodeURIComponent(rawConf.value));}"
 "async function loadAlarms(){const r=await fetch('/api/alarms',{headers:hdrs()});if(!r.ok)return;const d=await r.json();const ds=['Su','Mo','Tu','We','Th','Fr','Sa'];"
@@ -1568,6 +1628,18 @@ static void handle_client(int fd)
             wc.type = WCMD_APPLY_CONFIG; strcopy(wc.sval, sizeof(wc.sval), "allow"); strcopy(wc.sval2, sizeof(wc.sval2), v1);
             post_cmd(&wc); any = 1;
         }
+        int alias_changed = 0;
+        if (web_form_get(body, "alias", v1, sizeof(v1)) == 0 && strlen(v1) < 63) {
+            int ok_alias = 1;
+            for (const char *p = v1; *p; p++)
+                if ((unsigned char)*p < 0x20 || (unsigned char)*p == 0x7f)
+                    ok_alias = 0;
+            if (ok_alias && strcmp(v1, cfg.alias) != 0) {
+                memset(&wc, 0, sizeof(wc));
+                wc.type = WCMD_APPLY_CONFIG; strcopy(wc.sval, sizeof(wc.sval), "alias"); strcopy(wc.sval2, sizeof(wc.sval2), v1);
+                post_cmd(&wc); any = 1; alias_changed = 1;
+            }
+        }
         static const char *const simple_keys[] = {
             "friendly_name", "mic_gain_db", "even_volume", "noise_suppression", "auto_gain",
             "volume_multiplier", "tts_rate", "locale", "sendspin_duck_gain_db",
@@ -1578,6 +1650,8 @@ static void handle_client(int fd)
             "bt_presence", "bt_presence_interval_s", "bt_presence_away_misses",
         };
         for (size_t i = 0; i < sizeof(simple_keys) / sizeof(simple_keys[0]); i++) {
+            if (alias_changed && !strcmp(simple_keys[i], "friendly_name"))
+                continue; /* let alias update friendly_name cleanly */
             if (web_form_get(body, simple_keys[i], v1, sizeof(v1)) == 0 && v1[0]) {
                 memset(&wc, 0, sizeof(wc));
                 wc.type = WCMD_APPLY_CONFIG;
