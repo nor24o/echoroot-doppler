@@ -21,6 +21,11 @@ enum web_cmd_type {
     WCMD_BT_DISCOVERABLE,  /* ival = 0/1 */
     WCMD_SENDSPIN_UNPAIRED,/* ival = 0/1 */
     WCMD_LED_PREVIEW,      /* sval = pattern name (empty = restore normal) */
+    WCMD_LED_LIGHT,        /* has_state/ival, has_brightness/brightness, has_rgb/r,g,b, has_effect/sval */
+    WCMD_SET_NIGHT_MODE,   /* ival = 0/1 */
+    WCMD_SET_LED_BRIGHTNESS, /* ival = 0..100 */
+    WCMD_PLAY_SOUND,       /* sval = sound file path */
+    WCMD_NTP_SYNC,
     WCMD_SET_ROOM_STREAM,  /* ival = 0/1 */
     WCMD_ROOM_LISTENER,    /* ival = active listener count (0 or 1) */
     WCMD_OTA_CHECK,
@@ -33,6 +38,8 @@ enum web_cmd_type {
 struct web_cmd {
     enum web_cmd_type type;
     int ival;
+    int has_state, has_brightness, has_rgb, has_effect;
+    int brightness, r, g, b;
     char sval[128];
     char sval2[256];
 };
@@ -58,11 +65,32 @@ struct web_snapshot {
     int sendspin_linked;
     int mic_gain_db;
     int even_volume;
+    int noise_suppression;
+    int auto_gain;
+    double volume_multiplier;
+    int tts_rate;
+    char locale[16];
+    int sendspin_duck_gain_db;
+    int sendspin_output_latency_ms;
+    int start_timeout_ms, listen_timeout_ms, think_timeout_ms, conversation_timeout_s, ring_seconds;
+    int ota_check_hours;
+    int tls_insecure;
+    int led_brightness;
+    int led_night_mode;
+    int led_ring_on;
+    int led_ring_r, led_ring_g, led_ring_b;
+    char led_ring_effect[48];
+    char led_idle[48], led_wake[48], led_listening[48], led_thinking[48];
+    char led_speaking[48], led_error[48], led_timer[48], led_muted[48], led_monitor[48];
+    char sound_wake[160], sound_done[160], sound_error[160];
+    char sound_timer[160], sound_mute[160], sound_unmute[160];
     int room_stream_enabled;
     int room_listeners;
     int airplay_running;
     int snapcast_running;
     char snapcast_host[128];
+    char sys_time[48];
+    long uptime_s;
 };
 
 int  web_init(void);             /* returns pollable event fd, or -1 if disabled/error */

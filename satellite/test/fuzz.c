@@ -46,6 +46,22 @@ void sat_sendspin_unpaired(int on) { calls += on; api_sendspin_state(); }
 void sat_update_command(int cmd) { calls += cmd; api_update_state(); }
 void sat_room_stream_command(int on) { calls += on; api_room_stream_state(); }
 int sat_room_stream_enabled(void) { return 0; }
+void sat_light_state(int *on, int *bri, int *r, int *g, int *b, char *eff, size_t ecap) { if (on) *on = 0; if (bri) *bri = 100; if (r) *r = 0; if (g) *g = 180; if (b) *b = 255; if (eff && ecap) strcopy(eff, ecap, "None"); }
+void sat_light_command(int hs, int on, int hb, int bri, int hr, int r, int g, int b, int he, const char *eff) { (void)hs; (void)on; (void)hb; (void)bri; (void)hr; (void)r; (void)g; (void)b; (void)he; if (eff) calls += strlen(eff); api_light_state(); }
+int sat_night_mode(void) { return 0; }
+void sat_set_night_mode(int on) { calls += on; api_config_states(); }
+int sat_led_brightness(void) { return 100; }
+void sat_set_led_brightness(int pct) { calls += pct; api_config_states(); }
+void sat_set_mic_gain(int db) { calls += db; api_config_states(); }
+void sat_set_duck_gain(int db) { calls += db; api_config_states(); }
+void sat_set_even_volume(int on) { calls += on; api_config_states(); }
+int sat_wake_sound_enabled(void) { return 0; }
+void sat_set_wake_sound(int on) { calls += on; api_config_states(); }
+void sat_set_led_idle(const char *pat) { calls += strlen(pat); api_config_states(); }
+void sat_test_chime(void) { calls++; }
+void sat_request_restart(void) { calls++; }
+void sat_request_reboot(void) { calls++; }
+const char *sat_config_path(void) { return "/tmp/fuzz.conf"; }
 void sendspin_pairing_token(char *out, size_t cap) { strcopy(out, cap, "tok"); }
 int sendspin_unpaired(int set) { (void)set; return 0; }
 void ota_get_status(struct ota_status *out) { memset(out, 0, sizeof(*out)); strcopy(out->current_version, sizeof(out->current_version), SAT_VERSION); }
@@ -70,7 +86,7 @@ static size_t varint(uint8_t *p, uint64_t v) { size_t n = 0; do { p[n] = v & 0x7
 
 int main(int argc, char **argv)
 {
-    static const int types[] = { 1, 3, 5, 6, 7, 8, 9, 11, 20, 28, 33, 62, 65, 89, 91, 92, 106, 115, 118, 119, 121, 123, 200 };
+    static const int types[] = { 1, 3, 5, 6, 7, 8, 9, 11, 20, 28, 32, 33, 51, 54, 62, 65, 89, 91, 92, 106, 115, 118, 119, 121, 123, 200 };
     unsigned iters = argc > 1 ? atoi(argv[1]) : 20000;
     uint8_t buf[70000], sink[65536];
     srand(argc > 2 ? atoi(argv[2]) : 1);

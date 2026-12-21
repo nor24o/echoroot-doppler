@@ -1,0 +1,30 @@
+#!/bin/sh
+# Sync wall-clock time on boot so TLS (OTA updates) and local alarms work cleanly.
+
+case "$1" in
+  start)
+	printf "Starting NTP sync: "
+	(
+		for _ in 1 2 3 4 5 6; do
+			if [ -x /usr/bin/ntpdate ] && /usr/bin/ntpdate -b -u pool.ntp.org >/dev/null 2>&1; then
+				break
+			fi
+			sleep 5
+		done
+		[ -x /usr/sbin/ntpd ] && /usr/sbin/ntpd -s >/dev/null 2>&1
+	) &
+	echo "OK"
+	;;
+  stop)
+	killall ntpd 2>/dev/null || true
+	;;
+  restart)
+	"$0" stop
+	"$0" start
+	;;
+  *)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac
+exit 0

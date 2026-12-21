@@ -56,6 +56,11 @@ const int n_wake_words = 1;
 static int got_update_cmd;
 static int got_room_cmd = -1;
 static int got_alarm_fired;
+static int got_light_on = -1, got_light_bri = -1, got_light_r = -1, got_light_g = -1, got_light_b = -1;
+static char got_light_eff[48];
+static int got_night_mode = -1, got_mic_gain = -99, got_duck_gain = -1, got_even_vol = -1, got_wake_sound = -1;
+static int got_test_chime, got_restart, got_reboot;
+static char got_ww[32] = "alexa", got_led_idle[48] = "off";
 
 void logmsg(int level, const char *fmt, ...)
 {
@@ -91,8 +96,8 @@ void sat_va_response(int e) { (void)e; }
 void sat_va_event(int t, const struct va_kv *kv, int n) { (void)t; (void)kv; (void)n; }
 void sat_va_timer(int e, const char *id, const char *nm, unsigned t, unsigned l, int a) { (void)e; (void)id; (void)nm; (void)t; (void)l; (void)a; }
 void sat_va_announce(const char *m, const char *t, const char *p, int s) { (void)m; (void)t; (void)p; (void)s; }
-void sat_set_wake_word(const char *id) { (void)id; }
-const char *sat_wake_word_id(void) { return "alexa"; }
+void sat_set_wake_word(const char *id) { strcopy(got_ww, sizeof(got_ww), id); }
+const char *sat_wake_word_id(void) { return got_ww; }
 void sat_media_command(int a, int b, int c, float v, int d, const char *u, int e) { (void)a; (void)b; (void)c; (void)v; (void)d; (void)u; (void)e; }
 int  sat_media_state(float *v, int *m) { *v = 0.5f; *m = 0; return 1; }
 int  sat_mic_muted(void) { return 0; }
@@ -106,6 +111,36 @@ void sat_sendspin_unpaired(int on) { (void)on; }
 void sat_update_command(int cmd) { got_update_cmd = cmd; }
 void sat_room_stream_command(int on) { got_room_cmd = on; }
 int  sat_room_stream_enabled(void) { return got_room_cmd > 0; }
+void sat_light_state(int *on, int *bri, int *r, int *g, int *b, char *eff, size_t ecap)
+{
+    if (on) *on = got_light_on > 0;
+    if (bri) *bri = got_light_bri >= 0 ? got_light_bri : 100;
+    if (r) *r = got_light_r >= 0 ? got_light_r : 0;
+    if (g) *g = got_light_g >= 0 ? got_light_g : 180;
+    if (b) *b = got_light_b >= 0 ? got_light_b : 255;
+    if (eff && ecap) strcopy(eff, ecap, got_light_eff[0] ? got_light_eff : "None");
+}
+void sat_light_command(int hs, int on, int hb, int bri, int hr, int r, int g, int b, int he, const char *eff)
+{
+    if (hs) got_light_on = on;
+    if (hb) got_light_bri = bri;
+    if (hr) { got_light_r = r; got_light_g = g; got_light_b = b; }
+    if (he && eff) strcopy(got_light_eff, sizeof(got_light_eff), eff);
+}
+int  sat_night_mode(void) { return got_night_mode > 0; }
+void sat_set_night_mode(int on) { got_night_mode = on; }
+int  sat_led_brightness(void) { return got_light_bri >= 0 ? got_light_bri : 100; }
+void sat_set_led_brightness(int pct) { got_light_bri = pct; }
+void sat_set_mic_gain(int db) { got_mic_gain = db; }
+void sat_set_duck_gain(int db) { got_duck_gain = db; }
+void sat_set_even_volume(int on) { got_even_vol = on; }
+int  sat_wake_sound_enabled(void) { return got_wake_sound > 0; }
+void sat_set_wake_sound(int on) { got_wake_sound = on; }
+void sat_set_led_idle(const char *pat) { strcopy(got_led_idle, sizeof(got_led_idle), pat); }
+void sat_test_chime(void) { got_test_chime++; }
+void sat_request_restart(void) { got_restart++; }
+void sat_request_reboot(void) { got_reboot++; }
+const char *sat_config_path(void) { return "/tmp/echo-test-dummy.conf"; }
 void sat_local_alarm_fired(const struct local_alarm *a) { (void)a; got_alarm_fired++; }
 void sat_recent_logs(char *out, size_t cap) { strcopy(out, cap, "0.001 I test-log-line\n"); }
 void sendspin_pairing_token(char *out, size_t cap) { strcopy(out, cap, "TEST-TOKEN"); }
@@ -412,8 +447,22 @@ static void test_web_ui(void)
     assert(web_next_cmd(&wc) == 1);
     assert(wc.type == WCMD_SET_VOLUME && wc.ival == 72);
 
-    /* Traversal pattern must be rejected */
+    /* LED RGB + brightness + night mode endpoints */
+    assert(http_request(cfg.web_port, "POST", "/api/led/light", NULL, "on=1&brightness=45&r=255&g=128&b=0&effect=None", resp, sizeof(resp)) == 200);
+    assert(web_next_cmd(&wc) == 1);
+    assert(wc.type == WCMD_LED_LIGHT && wc.has_state && wc.ival == 1 && wc.has_brightness && wc.brightness == 45);
+    assert(wc.has_rgb && wc.r == 255 && wc.g == 128 && wc.b == 0);
+
+    assert(http_request(cfg.web_port, "POST", "/api/led/light", NULL, "night_mode=1", resp, sizeof(resp)) == 200);
+    assert(web_next_cmd(&wc) == 1);
+    assert(wc.type == WCMD_SET_NIGHT_MODE && wc.ival == 1);
+
+    assert(http_request(cfg.web_port, "GET", "/api/sounds", NULL, NULL, resp, sizeof(resp)) == 200);
+    assert(strstr(resp, "\"sounds\":") != NULL);
+
+    /* Traversal pattern & sound path must be rejected */
     assert(http_request(cfg.web_port, "POST", "/api/led/preview", NULL, "pattern=../bad", resp, sizeof(resp)) == 400);
+    assert(http_request(cfg.web_port, "POST", "/api/sound/preview", NULL, "path=/tmp/../etc/passwd", resp, sizeof(resp)) == 400);
 
     /* Room audio stream must be blocked when disabled */
     assert(http_request(cfg.web_port, "GET", "/api/audio/stream.wav", NULL, NULL, resp, sizeof(resp)) == 403);
@@ -463,7 +512,7 @@ static void test_esphome_update_and_room_entity(void)
     pump_api();
 
     /* Send Hello (1), ListEntities (11), SubscribeStates (20), UpdateCommand CHECK (118, key=0x65636809, cmd=2) */
-    uint8_t req[64];
+    uint8_t req[256];
     size_t n = 0;
     req[n++] = 0; req[n++] = 0; req[n++] = 1;  /* HELLO */
     req[n++] = 0; req[n++] = 0; req[n++] = 11; /* LIST_ENTITIES */
@@ -494,22 +543,65 @@ static void test_esphome_update_and_room_entity(void)
     memcpy(req + n, sw_pl, spl);
     n += spl;
 
+    /* LightCommand for LED Ring (key=0x6563680b, on=1, brightness=0.5, rgb=1,0,0.5) */
+    struct pbuf lp = {0};
+    pb_fixed32(&lp, 1, 0x6563680bu);
+    pb_uint(&lp, 2, 1); pb_uint(&lp, 3, 1);
+    pb_uint(&lp, 4, 1); pb_float(&lp, 5, 0.5f);
+    pb_uint(&lp, 6, 1); pb_float(&lp, 7, 1.0f); pb_float(&lp, 8, 0.0f); pb_float(&lp, 9, 0.5f);
+    req[n++] = 0;
+    n += put_varint(req + n, lp.len);
+    n += put_varint(req + n, 32);
+    memcpy(req + n, lp.p, lp.len);
+    n += lp.len;
+    pb_free(&lp);
+
+    /* NumberCommand for Mic Gain (key=0x6563680c, val=26.0) */
+    struct pbuf np = {0};
+    pb_fixed32(&np, 1, 0x6563680cu);
+    pb_float(&np, 2, 26.0f);
+    req[n++] = 0;
+    n += put_varint(req + n, np.len);
+    n += put_varint(req + n, 51);
+    memcpy(req + n, np.p, np.len);
+    n += np.len;
+    pb_free(&np);
+
+    /* SelectCommand for Wake Word (key=0x6563680f, val="computer") */
+    struct pbuf selp = {0};
+    pb_fixed32(&selp, 1, 0x6563680fu);
+    pb_str(&selp, 2, "computer");
+    req[n++] = 0;
+    n += put_varint(req + n, selp.len);
+    n += put_varint(req + n, 54);
+    memcpy(req + n, selp.p, selp.len);
+    n += selp.len;
+    pb_free(&selp);
+
     assert(send(fd, req, n, 0) == (ssize_t)n);
     pump_api();
 
-    uint8_t rx[4096];
+    uint8_t rx[8192];
     ssize_t r = recv(fd, rx, sizeof(rx), MSG_DONTWAIT);
     assert(r > 0);
-    /* Verify both firmware_update and room_monitor entities were emitted */
-    int found_upd = 0, found_room = 0;
+    int found_upd = 0, found_room = 0, found_led = 0, found_gain = 0, found_night = 0;
     for (ssize_t i = 0; i + 15 < r; i++) {
         if (memcmp(rx + i, "firmware_update", 15) == 0) found_upd = 1;
         if (memcmp(rx + i, "room_monitor", 12) == 0) found_room = 1;
+        if (memcmp(rx + i, "led_ring", 8) == 0) found_led = 1;
+        if (memcmp(rx + i, "mic_gain", 8) == 0) found_gain = 1;
+        if (memcmp(rx + i, "night_mode", 10) == 0) found_night = 1;
     }
     assert(found_upd == 1);
     assert(found_room == 1);
+    assert(found_led == 1);
+    assert(found_gain == 1);
+    assert(found_night == 1);
     assert(got_update_cmd == 2);
     assert(got_room_cmd == 1);
+    assert(got_light_on == 1 && got_light_bri == 50 && got_light_r == 255 && got_light_g == 0 && got_light_b == 128);
+    assert(got_mic_gain == 26);
+    assert(strcmp(got_ww, "computer") == 0);
     close(fd);
 }
 

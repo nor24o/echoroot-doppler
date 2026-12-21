@@ -66,6 +66,13 @@ struct config cfg = {
     .led_error = "error",
     .led_timer = "ready_timer",
     .led_muted = "mics-off_on",
+    .led_brightness = 100,
+    .led_night_mode = 0,
+    .led_ring_on = 0,
+    .led_ring_r = 0,
+    .led_ring_g = 180,
+    .led_ring_b = 255,
+    .led_ring_effect = "None",
     .sound_timer = EARCON "system_alerts_melodic_01_short.wav",
     .sound_mute = EARCON "controls_buttons_mic_off.wav",
     .sound_unmute = EARCON "controls_buttons_mic_on.wav",
@@ -144,7 +151,10 @@ static const struct wake_word *active_ww = &wake_words[0];
 static char led_current[48];
 static char led_preview[48];
 static char alarm_led_override[48];
+static uint64_t led_rgb_apply_at;    /* deferred solid RGB write after ledd settles */
+static int led_solid_active;
 static char config_path_active[160] = "/etc/echo-satellite.conf";
+static uint64_t start_mono_ms;
 static int room_stream_on;
 static int room_listeners;
 static int want_reboot;
@@ -264,6 +274,8 @@ static const struct {
     I(ring_seconds), I(ring_gap_ms),
     S(led_idle), S(led_wake), S(led_listening), S(led_thinking),
     S(led_speaking), S(led_error), S(led_timer), S(led_muted),
+    I(led_brightness), I(led_night_mode), I(led_ring_on),
+    I(led_ring_r), I(led_ring_g), I(led_ring_b), S(led_ring_effect),
     S(sound_wake), S(sound_done), S(sound_error), S(sound_timer), S(sound_mute), S(sound_unmute),
     I(sendspin), I(sendspin_port), S(sendspin_state_dir), I(sendspin_duck_gain_db),
     I(sendspin_output_latency_ms), I(sendspin_unpaired), S(sendspin_codecs),
@@ -383,6 +395,18 @@ static void config_finish(void)
         cfg.ota_check_hours = 0;
     if (cfg.ota_trial_commit_s < 10)
         cfg.ota_trial_commit_s = 120;
+    if (cfg.led_brightness < 0)
+        cfg.led_brightness = 0;
+    if (cfg.led_brightness > 100)
+        cfg.led_brightness = 100;
+    if (cfg.led_ring_r < 0) cfg.led_ring_r = 0;
+    if (cfg.led_ring_r > 255) cfg.led_ring_r = 255;
+    if (cfg.led_ring_g < 0) cfg.led_ring_g = 0;
+    if (cfg.led_ring_g > 255) cfg.led_ring_g = 255;
+    if (cfg.led_ring_b < 0) cfg.led_ring_b = 0;
+    if (cfg.led_ring_b > 255) cfg.led_ring_b = 255;
+    if (!cfg.led_ring_effect[0])
+        strcopy(cfg.led_ring_effect, sizeof(cfg.led_ring_effect), "None");
     room_stream_on = cfg.room_stream != 0;
 }
 
@@ -827,35 +851,107 @@ static void state_save(void)
     fclose(f);
 }
 
-/* ---- LED ring ------------------------------------------------------------ */
+/* ---- LED ring (ledd animations + direct LP5523 hardware RGB & brightness) - */
+
+static void write_sysfs_str(const char *path, const char *val)
+{
+    int fd = open(path, O_WRONLY);
+    if (fd < 0)
+        return;
+    size_t len = strlen(val);
+    if (write(fd, val, len) < 0) {
+    }
+    close(fd);
+}
+
+static void lp5523_apply_brightness(int pct)
+{
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    int cur = pct == 0 ? 0 : (pct * 150 + 50) / 100;
+    if (pct > 0 && cur < 1)
+        cur = 1;
+    char val[16];
+    snprintf(val, sizeof(val), "%d\n", cur);
+    for (int chip = 0; chip < 4; chip++) {
+        for (int ch = 0; ch < 9; ch++) {
+            char path[96];
+            snprintf(path, sizeof(path), "/sys/class/leds/lp5523:%d:channel%d/led_current", chip, ch);
+            write_sysfs_str(path, val);
+        }
+    }
+}
+
+/* LP5523 wiring on Echo 1st Gen: ch0..5 = G,B,G,B,G,B and ch6..8 = R,R,R. */
+static void lp5523_apply_rgb(int r, int g, int b)
+{
+    char val[64];
+    snprintf(val, sizeof(val), "%d %d %d %d %d %d %d %d %d\n", g, b, g, b, g, b, r, r, r);
+    for (int addr = 2; addr <= 5; addr++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/sys/bus/i2c/devices/2-003%d/all_leds", addr);
+        write_sysfs_str(path, val);
+    }
+}
 
 static void led_update(void)
 {
-    const char *p;
+    const char *p = NULL;
+    int want_solid = 0;
 
     if (ringing) {
         p = alarm_led_override[0] ? alarm_led_override : cfg.led_timer;
-    } else if (state == ST_IDLE && led_preview[0]) {
-        p = led_preview;
-    } else {
+    } else if (cfg.led_night_mode) {
+        p = "off";
+    } else if (state != ST_IDLE) {
         switch (state) {
         case ST_STARTING:  p = cfg.led_wake; break;
         case ST_LISTENING: p = cfg.led_listening; break;
         case ST_THINKING:  p = cfg.led_thinking; break;
         case ST_SPEAKING:  p = cfg.led_speaking; break;
         case ST_ERROR:     p = cfg.led_error; break;
-        default:
-            if (mic_muted)
-                p = cfg.led_muted;
-            else if (room_listeners > 0 && cfg.led_monitor[0])
-                p = cfg.led_monitor;
-            else
-                p = cfg.led_idle;
-            break;
+        default:           p = cfg.led_idle; break;
         }
+    } else if (led_preview[0]) {
+        p = led_preview;
+    } else if (mic_muted && cfg.led_muted[0]) {
+        p = cfg.led_muted;
+    } else if (room_listeners > 0 && cfg.led_monitor[0] && strcmp(cfg.led_monitor, "off") != 0) {
+        p = cfg.led_monitor;
+    } else if (cfg.led_ring_on) {
+        if (cfg.led_ring_effect[0] && strcmp(cfg.led_ring_effect, "None") != 0) {
+            p = cfg.led_ring_effect;
+        } else {
+            want_solid = 1;
+        }
+    } else {
+        p = cfg.led_idle;
     }
-    if (!*p || !strcmp(p, led_current))
+
+    if (want_solid) {
+        char tag[48];
+        snprintf(tag, sizeof(tag), "rgb:#%02x%02x%02x", cfg.led_ring_r, cfg.led_ring_g, cfg.led_ring_b);
+        if (!led_solid_active) {
+            bus_set_str(SVC_LEDD, "Pattern", "off");
+            led_solid_active = 1;
+            led_rgb_apply_at = now_ms() + 80;
+        } else {
+            lp5523_apply_rgb(cfg.led_ring_r, cfg.led_ring_g, cfg.led_ring_b);
+            led_rgb_apply_at = 0;
+        }
+        strcopy(led_current, sizeof(led_current), tag);
         return;
+    }
+
+    int was_solid = led_solid_active;
+    led_solid_active = 0;
+    led_rgb_apply_at = 0;
+    if (!p || !*p)
+        return;
+    if (!was_solid && !strcmp(p, led_current))
+        return;
+    if (was_solid && !strcmp(p, "off"))
+        lp5523_apply_rgb(0, 0, 0);
     strcopy(led_current, sizeof(led_current), p);
     bus_set_str(SVC_LEDD, "Pattern", p);
 }
@@ -1400,6 +1496,7 @@ void sat_set_wake_word(const char *id)
     state_save();
     if (asr_ready)
         asr_setup();
+    api_config_states();
 }
 
 int sat_ringing(void) { return ringing; }
@@ -1504,6 +1601,190 @@ void sat_room_stream_command(int on)
     api_room_stream_state();
     led_update();
 }
+
+static void ntp_sync_async(void)
+{
+    if (access("/usr/bin/ntpdate", X_OK) != 0)
+        return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        int fd = open("/dev/null", O_RDWR);
+        if (fd >= 0) {
+            dup2(fd, 0); dup2(fd, 1); dup2(fd, 2);
+            if (fd > 2) close(fd);
+        }
+        execl("/usr/bin/ntpdate", "ntpdate", "-b", "-u", "pool.ntp.org", (char *)NULL);
+        _exit(127);
+    }
+}
+
+void sat_light_state(int *on, int *brightness, int *r, int *g, int *b, char *effect, size_t ecap)
+{
+    if (on) *on = cfg.led_ring_on && !cfg.led_night_mode;
+    if (brightness) *brightness = cfg.led_brightness;
+    if (r) *r = cfg.led_ring_r;
+    if (g) *g = cfg.led_ring_g;
+    if (b) *b = cfg.led_ring_b;
+    if (effect && ecap)
+        strcopy(effect, ecap, cfg.led_ring_effect[0] ? cfg.led_ring_effect : "None");
+}
+
+void sat_light_command(int has_state, int on, int has_brightness, int brightness,
+                       int has_rgb, int r, int g, int b, int has_effect, const char *effect)
+{
+    char num[16];
+    if (has_state) {
+        cfg.led_ring_on = on ? 1 : 0;
+        if (cfg.led_ring_on && cfg.led_night_mode) {
+            cfg.led_night_mode = 0;
+            config_persist_key("led_night_mode", "0");
+            api_config_states();
+        }
+        if (!cfg.led_ring_on)
+            led_preview[0] = 0;
+        config_persist_key("led_ring_on", cfg.led_ring_on ? "1" : "0");
+    }
+    if (has_brightness) {
+        if (brightness < 0) brightness = 0;
+        if (brightness > 100) brightness = 100;
+        cfg.led_brightness = brightness;
+        lp5523_apply_brightness(cfg.led_brightness);
+        snprintf(num, sizeof(num), "%d", cfg.led_brightness);
+        config_persist_key("led_brightness", num);
+    }
+    if (has_rgb) {
+        if (r < 0) r = 0;
+        if (r > 255) r = 255;
+        if (g < 0) g = 0;
+        if (g > 255) g = 255;
+        if (b < 0) b = 0;
+        if (b > 255) b = 255;
+        cfg.led_ring_r = r;
+        cfg.led_ring_g = g;
+        cfg.led_ring_b = b;
+        if (!has_effect) {
+            strcopy(cfg.led_ring_effect, sizeof(cfg.led_ring_effect), "None");
+            config_persist_key("led_ring_effect", "None");
+        }
+        snprintf(num, sizeof(num), "%d", r); config_persist_key("led_ring_r", num);
+        snprintf(num, sizeof(num), "%d", g); config_persist_key("led_ring_g", num);
+        snprintf(num, sizeof(num), "%d", b); config_persist_key("led_ring_b", num);
+    }
+    if (has_effect && effect) {
+        const char *ef = (*effect) ? effect : "None";
+        strcopy(cfg.led_ring_effect, sizeof(cfg.led_ring_effect), ef);
+        config_persist_key("led_ring_effect", cfg.led_ring_effect);
+    }
+    led_update();
+    api_light_state();
+    api_config_states();
+}
+
+int sat_night_mode(void) { return cfg.led_night_mode; }
+
+void sat_set_night_mode(int on)
+{
+    cfg.led_night_mode = on ? 1 : 0;
+    if (cfg.led_night_mode)
+        led_preview[0] = 0;
+    config_persist_key("led_night_mode", cfg.led_night_mode ? "1" : "0");
+    logi("led: night mode %s", cfg.led_night_mode ? "ON (ring dark)" : "OFF");
+    led_update();
+    api_light_state();
+    api_config_states();
+}
+
+int sat_led_brightness(void) { return cfg.led_brightness; }
+
+void sat_set_led_brightness(int pct)
+{
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    cfg.led_brightness = pct;
+    lp5523_apply_brightness(pct);
+    char num[16];
+    snprintf(num, sizeof(num), "%d", pct);
+    config_persist_key("led_brightness", num);
+    api_light_state();
+    api_config_states();
+}
+
+void sat_set_mic_gain(int db)
+{
+    if (db < -20) db = -20;
+    if (db > 48) db = 48;
+    cfg.mic_gain_db = db;
+    mic_set_gain_db(db);
+    char num[16];
+    snprintf(num, sizeof(num), "%d", db);
+    config_persist_key("mic_gain_db", num);
+    api_config_states();
+}
+
+void sat_set_duck_gain(int db)
+{
+    if (db < 0) db = 0;
+    if (db > 60) db = 60;
+    cfg.sendspin_duck_gain_db = db;
+    char num[16];
+    snprintf(num, sizeof(num), "%d", db);
+    config_persist_key("sendspin_duck_gain_db", num);
+    api_config_states();
+}
+
+void sat_set_even_volume(int on)
+{
+    cfg.even_volume = on ? 1 : 0;
+    config_persist_key("even_volume", cfg.even_volume ? "1" : "0");
+    api_config_states();
+}
+
+int sat_wake_sound_enabled(void) { return cfg.sound_wake[0] != 0; }
+
+void sat_set_wake_sound(int on)
+{
+    if (on) {
+        strcopy(cfg.sound_wake, sizeof(cfg.sound_wake), EARCON "system_state_active_start.wav");
+        strcopy(cfg.sound_done, sizeof(cfg.sound_done), EARCON "system_state_user_speech_confirmed.wav");
+    } else {
+        cfg.sound_wake[0] = 0;
+        cfg.sound_done[0] = 0;
+    }
+    config_persist_key("sound_wake", cfg.sound_wake);
+    config_persist_key("sound_done", cfg.sound_done);
+    api_config_states();
+}
+
+void sat_set_led_idle(const char *pat)
+{
+    if (!pat || !*pat)
+        pat = "off";
+    strcopy(cfg.led_idle, sizeof(cfg.led_idle), pat);
+    config_persist_key("led_idle", cfg.led_idle);
+    led_update();
+    api_config_states();
+}
+
+void sat_test_chime(void)
+{
+    const char *p = cfg.sound_wake[0] ? cfg.sound_wake : EARCON "system_state_active_start.wav";
+    play_earcon(p);
+}
+
+void sat_request_restart(void)
+{
+    logi("restart requested");
+    quit = 1;
+}
+
+void sat_request_reboot(void)
+{
+    logi("system reboot requested");
+    want_reboot = 1;
+    quit = 1;
+}
+
+const char *sat_config_path(void) { return config_path_active; }
 int sat_duck_active(void)
 {
     return state != ST_IDLE || ringing || (play_kind != PK_NONE && play_kind != PK_MEDIA);
@@ -1821,11 +2102,52 @@ static void publish_web_snapshot(void)
     s.sendspin_linked = cfg.sendspin && sendspin_linked();
     s.mic_gain_db = cfg.mic_gain_db;
     s.even_volume = cfg.even_volume;
+    s.noise_suppression = cfg.noise_suppression;
+    s.auto_gain = cfg.auto_gain;
+    s.volume_multiplier = cfg.volume_multiplier;
+    s.tts_rate = cfg.tts_rate;
+    strcopy(s.locale, sizeof(s.locale), cfg.locale);
+    s.sendspin_duck_gain_db = cfg.sendspin_duck_gain_db;
+    s.sendspin_output_latency_ms = cfg.sendspin_output_latency_ms;
+    s.start_timeout_ms = cfg.start_timeout_ms;
+    s.listen_timeout_ms = cfg.listen_timeout_ms;
+    s.think_timeout_ms = cfg.think_timeout_ms;
+    s.conversation_timeout_s = cfg.conversation_timeout_s;
+    s.ring_seconds = cfg.ring_seconds;
+    s.ota_check_hours = cfg.ota_check_hours;
+    s.tls_insecure = cfg.tls_insecure;
+    s.led_brightness = cfg.led_brightness;
+    s.led_night_mode = cfg.led_night_mode;
+    s.led_ring_on = cfg.led_ring_on;
+    s.led_ring_r = cfg.led_ring_r;
+    s.led_ring_g = cfg.led_ring_g;
+    s.led_ring_b = cfg.led_ring_b;
+    strcopy(s.led_ring_effect, sizeof(s.led_ring_effect), cfg.led_ring_effect);
+    strcopy(s.led_idle, sizeof(s.led_idle), cfg.led_idle);
+    strcopy(s.led_wake, sizeof(s.led_wake), cfg.led_wake);
+    strcopy(s.led_listening, sizeof(s.led_listening), cfg.led_listening);
+    strcopy(s.led_thinking, sizeof(s.led_thinking), cfg.led_thinking);
+    strcopy(s.led_speaking, sizeof(s.led_speaking), cfg.led_speaking);
+    strcopy(s.led_error, sizeof(s.led_error), cfg.led_error);
+    strcopy(s.led_timer, sizeof(s.led_timer), cfg.led_timer);
+    strcopy(s.led_muted, sizeof(s.led_muted), cfg.led_muted);
+    strcopy(s.led_monitor, sizeof(s.led_monitor), cfg.led_monitor);
+    strcopy(s.sound_wake, sizeof(s.sound_wake), cfg.sound_wake);
+    strcopy(s.sound_done, sizeof(s.sound_done), cfg.sound_done);
+    strcopy(s.sound_error, sizeof(s.sound_error), cfg.sound_error);
+    strcopy(s.sound_timer, sizeof(s.sound_timer), cfg.sound_timer);
+    strcopy(s.sound_mute, sizeof(s.sound_mute), cfg.sound_mute);
+    strcopy(s.sound_unmute, sizeof(s.sound_unmute), cfg.sound_unmute);
     s.room_stream_enabled = room_stream_on;
     s.room_listeners = room_listeners;
     s.airplay_running = pid_alive("/var/run/shairport-sync.pid");
     s.snapcast_running = pid_alive("/var/run/snapclient.pid");
     read_snapcast_host(s.snapcast_host, sizeof(s.snapcast_host));
+    time_t now_t = time(NULL);
+    struct tm tm_buf;
+    if (gmtime_r(&now_t, &tm_buf))
+        strftime(s.sys_time, sizeof(s.sys_time), "%Y-%m-%d %H:%M:%S UTC", &tm_buf);
+    s.uptime_s = (long)((now_ms() - start_mono_ms) / 1000ULL);
     web_update_snapshot(&s);
 }
 
@@ -1867,6 +2189,26 @@ static void handle_web_cmd(const struct web_cmd *c)
         strcopy(led_preview, sizeof(led_preview), c->sval);
         led_update();
         break;
+    case WCMD_LED_LIGHT:
+        sat_light_command(c->has_state, c->ival, c->has_brightness, c->brightness,
+                          c->has_rgb, c->r, c->g, c->b, c->has_effect, c->sval);
+        break;
+    case WCMD_SET_NIGHT_MODE:
+        sat_set_night_mode(c->ival);
+        break;
+    case WCMD_SET_LED_BRIGHTNESS:
+        sat_set_led_brightness(c->ival);
+        break;
+    case WCMD_PLAY_SOUND:
+        if (c->sval[0])
+            play_earcon(c->sval);
+        else
+            sat_test_chime();
+        break;
+    case WCMD_NTP_SYNC:
+        logi("ntp: manual sync requested");
+        ntp_sync_async();
+        break;
     case WCMD_SET_ROOM_STREAM:
         sat_room_stream_command(c->ival);
         config_persist_key("room_stream", c->ival ? "1" : "0");
@@ -1882,37 +2224,129 @@ static void handle_web_cmd(const struct web_cmd *c)
         ota_install_async();
         break;
     case WCMD_RESTART:
-        logi("web: restart requested");
-        quit = 1;
+        sat_request_restart();
         break;
     case WCMD_REBOOT:
-        logi("web: system reboot requested");
-        want_reboot = 1;
-        quit = 1;
+        sat_request_reboot();
         break;
-    case WCMD_APPLY_CONFIG:
-        if (!strcmp(c->sval, "allow")) {
-            strcopy(cfg.allow, sizeof(cfg.allow), c->sval2);
+    case WCMD_APPLY_CONFIG: {
+        const char *k = c->sval, *val = c->sval2;
+        if (!strcmp(k, "allow")) {
+            strcopy(cfg.allow, sizeof(cfg.allow), val);
             config_persist_key("allow", cfg.allow);
-        } else if (!strcmp(c->sval, "friendly_name")) {
-            strcopy(cfg.friendly_name, sizeof(cfg.friendly_name), c->sval2);
+        } else if (!strcmp(k, "friendly_name")) {
+            strcopy(cfg.friendly_name, sizeof(cfg.friendly_name), val);
             cfg.friendly_name_explicit = 1;
             config_persist_key("friendly_name", cfg.friendly_name);
             mdns_publish();
-        } else if (!strcmp(c->sval, "mic_gain_db")) {
-            int g = atoi(c->sval2);
-            if (g < -20) g = -20;
-            if (g > 48) g = 48;
-            cfg.mic_gain_db = g;
-            mic_set_gain_db(g);
-            char num[16];
-            snprintf(num, sizeof(num), "%d", g);
-            config_persist_key("mic_gain_db", num);
-        } else if (!strcmp(c->sval, "even_volume")) {
-            cfg.even_volume = atoi(c->sval2) ? 1 : 0;
-            config_persist_key("even_volume", cfg.even_volume ? "1" : "0");
+        } else if (!strcmp(k, "mic_gain_db")) {
+            sat_set_mic_gain(atoi(val));
+        } else if (!strcmp(k, "even_volume")) {
+            sat_set_even_volume(atoi(val));
+        } else if (!strcmp(k, "noise_suppression")) {
+            int nv = atoi(val);
+            if (nv < 0) nv = 0;
+            if (nv > 4) nv = 4;
+            cfg.noise_suppression = nv;
+            char nb[16]; snprintf(nb, sizeof(nb), "%d", nv);
+            config_persist_key(k, nb);
+        } else if (!strcmp(k, "auto_gain")) {
+            int nv = atoi(val);
+            if (nv < 0) nv = 0;
+            if (nv > 31) nv = 31;
+            cfg.auto_gain = nv;
+            char nb[16]; snprintf(nb, sizeof(nb), "%d", nv);
+            config_persist_key(k, nb);
+        } else if (!strcmp(k, "volume_multiplier")) {
+            double dv = atof(val);
+            if (dv < 0.1) dv = 0.1;
+            if (dv > 4.0) dv = 4.0;
+            cfg.volume_multiplier = dv;
+            char nb[24]; snprintf(nb, sizeof(nb), "%.2f", dv);
+            config_persist_key(k, nb);
+        } else if (!strcmp(k, "tts_rate")) {
+            int nv = atoi(val);
+            if (nv < 8000) nv = 8000;
+            if (nv > 48000) nv = 48000;
+            cfg.tts_rate = nv;
+            char nb[16]; snprintf(nb, sizeof(nb), "%d", nv);
+            config_persist_key(k, nb);
+        } else if (!strcmp(k, "locale")) {
+            strcopy(cfg.locale, sizeof(cfg.locale), val);
+            config_persist_key(k, cfg.locale);
+        } else if (!strcmp(k, "sendspin_duck_gain_db")) {
+            sat_set_duck_gain(atoi(val));
+        } else if (!strcmp(k, "sendspin_output_latency_ms")) {
+            int nv = atoi(val);
+            if (nv < 0) nv = 0;
+            if (nv > 1000) nv = 1000;
+            cfg.sendspin_output_latency_ms = nv;
+            char nb[16]; snprintf(nb, sizeof(nb), "%d", nv);
+            config_persist_key(k, nb);
+        } else if (!strcmp(k, "start_timeout_ms")) {
+            int nv = atoi(val); if (nv < 1000) nv = 1000; if (nv > 30000) nv = 30000;
+            cfg.start_timeout_ms = nv;
+            char nb[16]; snprintf(nb, sizeof(nb), "%d", nv); config_persist_key(k, nb);
+        } else if (!strcmp(k, "listen_timeout_ms")) {
+            int nv = atoi(val); if (nv < 3000) nv = 3000; if (nv > 120000) nv = 120000;
+            cfg.listen_timeout_ms = nv;
+            char nb[16]; snprintf(nb, sizeof(nb), "%d", nv); config_persist_key(k, nb);
+        } else if (!strcmp(k, "think_timeout_ms")) {
+            int nv = atoi(val); if (nv < 5000) nv = 5000; if (nv > 180000) nv = 180000;
+            cfg.think_timeout_ms = nv;
+            char nb[16]; snprintf(nb, sizeof(nb), "%d", nv); config_persist_key(k, nb);
+        } else if (!strcmp(k, "conversation_timeout_s")) {
+            int nv = atoi(val); if (nv < 10) nv = 10; if (nv > 3600) nv = 3600;
+            cfg.conversation_timeout_s = nv;
+            char nb[16]; snprintf(nb, sizeof(nb), "%d", nv); config_persist_key(k, nb);
+        } else if (!strcmp(k, "ring_seconds")) {
+            int nv = atoi(val); if (nv < 5) nv = 5; if (nv > 3600) nv = 3600;
+            cfg.ring_seconds = nv;
+            char nb[16]; snprintf(nb, sizeof(nb), "%d", nv); config_persist_key(k, nb);
+        } else if (!strcmp(k, "ota_check_hours")) {
+            int nv = atoi(val); if (nv < 0) nv = 0; if (nv > 168) nv = 168;
+            cfg.ota_check_hours = nv;
+            char nb[16]; snprintf(nb, sizeof(nb), "%d", nv); config_persist_key(k, nb);
+        } else if (!strcmp(k, "tls_insecure")) {
+            cfg.tls_insecure = atoi(val) ? 1 : 0;
+            config_persist_key(k, cfg.tls_insecure ? "1" : "0");
+        } else if (!strcmp(k, "led_brightness")) {
+            sat_set_led_brightness(atoi(val));
+        } else if (!strcmp(k, "led_night_mode")) {
+            sat_set_night_mode(atoi(val));
+        } else if (!strcmp(k, "led_idle")) {
+            sat_set_led_idle(val);
+        } else if (!strcmp(k, "led_wake")) {
+            strcopy(cfg.led_wake, sizeof(cfg.led_wake), val); config_persist_key(k, cfg.led_wake);
+        } else if (!strcmp(k, "led_listening")) {
+            strcopy(cfg.led_listening, sizeof(cfg.led_listening), val); config_persist_key(k, cfg.led_listening);
+        } else if (!strcmp(k, "led_thinking")) {
+            strcopy(cfg.led_thinking, sizeof(cfg.led_thinking), val); config_persist_key(k, cfg.led_thinking);
+        } else if (!strcmp(k, "led_speaking")) {
+            strcopy(cfg.led_speaking, sizeof(cfg.led_speaking), val); config_persist_key(k, cfg.led_speaking);
+        } else if (!strcmp(k, "led_error")) {
+            strcopy(cfg.led_error, sizeof(cfg.led_error), val); config_persist_key(k, cfg.led_error);
+        } else if (!strcmp(k, "led_timer")) {
+            strcopy(cfg.led_timer, sizeof(cfg.led_timer), val); config_persist_key(k, cfg.led_timer);
+        } else if (!strcmp(k, "led_muted")) {
+            strcopy(cfg.led_muted, sizeof(cfg.led_muted), val); config_persist_key(k, cfg.led_muted); led_update();
+        } else if (!strcmp(k, "led_monitor")) {
+            strcopy(cfg.led_monitor, sizeof(cfg.led_monitor), val); config_persist_key(k, cfg.led_monitor); led_update();
+        } else if (!strcmp(k, "sound_wake")) {
+            strcopy(cfg.sound_wake, sizeof(cfg.sound_wake), val); config_persist_key(k, cfg.sound_wake); api_config_states();
+        } else if (!strcmp(k, "sound_done")) {
+            strcopy(cfg.sound_done, sizeof(cfg.sound_done), val); config_persist_key(k, cfg.sound_done);
+        } else if (!strcmp(k, "sound_error")) {
+            strcopy(cfg.sound_error, sizeof(cfg.sound_error), val); config_persist_key(k, cfg.sound_error);
+        } else if (!strcmp(k, "sound_timer")) {
+            strcopy(cfg.sound_timer, sizeof(cfg.sound_timer), val); config_persist_key(k, cfg.sound_timer);
+        } else if (!strcmp(k, "sound_mute")) {
+            strcopy(cfg.sound_mute, sizeof(cfg.sound_mute), val); config_persist_key(k, cfg.sound_mute);
+        } else if (!strcmp(k, "sound_unmute")) {
+            strcopy(cfg.sound_unmute, sizeof(cfg.sound_unmute), val); config_persist_key(k, cfg.sound_unmute);
         }
         break;
+    }
     default:
         break;
     }
@@ -1995,8 +2429,12 @@ int main(int argc, char **argv)
         logw("sendspin: cannot start listener on %d", cfg.sendspin_port);
     mic_open();   /* retried on the first request if the buffer is not there yet */
 
+    start_mono_ms = now_ms();
+    if (time(NULL) < 1700000000L)
+        ntp_sync_async();
     if (bus_get_int(SVC_BUTTOND, "muteState", &v) == 0)
         mic_muted = v == BTN_MUTE_ON;
+    lp5523_apply_brightness(cfg.led_brightness);
     led_update();
     publish_web_snapshot();
 
@@ -2033,6 +2471,8 @@ int main(int argc, char **argv)
             timeout = vol_enforce_at > now ? (int)(vol_enforce_at - now) : 0;
         if (vol_save_seen && vol_save_at < now + (uint64_t)timeout)
             timeout = vol_save_at > now ? (int)(vol_save_at - now) : 0;
+        if (led_rgb_apply_at && led_rgb_apply_at < now + (uint64_t)timeout)
+            timeout = led_rgb_apply_at > now ? (int)(led_rgb_apply_at - now) : 0;
 
         if (poll(fds, (nfds_t)n, timeout) < 0 && errno != EINTR) {
             loge("poll: %s", strerror(errno));
@@ -2095,6 +2535,11 @@ int main(int argc, char **argv)
         }
         if (deadline && now >= deadline)
             on_deadline();
+        if (led_rgb_apply_at && now >= led_rgb_apply_at) {
+            led_rgb_apply_at = 0;
+            if (led_solid_active && !cfg.led_night_mode && !ringing)
+                lp5523_apply_rgb(cfg.led_ring_r, cfg.led_ring_g, cfg.led_ring_b);
+        }
         if (ringing && now >= ring_until)
             ring_stop();
         if (mute_want >= 0 && now >= mute_want_until) {
@@ -2130,7 +2575,9 @@ int main(int argc, char **argv)
     if (vol_save_seen || atomic_load(&vol_dirty))
         state_save();
     player_stop();
+    led_solid_active = 0;
     strcopy(led_current, sizeof(led_current), "");
+    lp5523_apply_rgb(0, 0, 0);
     if (cfg.led_idle[0])
         bus_set_str(SVC_LEDD, "Pattern", cfg.led_idle);
     if (want_reboot) {

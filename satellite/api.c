@@ -31,10 +31,13 @@ enum {
     MSG_HELLO_REQ = 1, MSG_HELLO_RESP = 2, MSG_AUTH_REQ = 3, MSG_AUTH_RESP = 4,
     MSG_DISCONNECT_REQ = 5, MSG_DISCONNECT_RESP = 6, MSG_PING_REQ = 7, MSG_PING_RESP = 8,
     MSG_DEVICE_INFO_REQ = 9, MSG_DEVICE_INFO_RESP = 10,
-    MSG_LIST_ENTITIES_REQ = 11, MSG_LIST_BINARY_SENSOR = 12, MSG_LIST_SWITCH = 17,
-    MSG_LIST_TEXT_SENSOR = 18, MSG_LIST_ENTITIES_DONE = 19, MSG_SUBSCRIBE_STATES = 20,
-    MSG_BINARY_SENSOR_STATE = 21, MSG_SWITCH_STATE = 26, MSG_TEXT_SENSOR_STATE = 27,
-    MSG_SWITCH_COMMAND = 33,
+    MSG_LIST_ENTITIES_REQ = 11, MSG_LIST_BINARY_SENSOR = 12, MSG_LIST_LIGHT = 15,
+    MSG_LIST_SWITCH = 17, MSG_LIST_TEXT_SENSOR = 18, MSG_LIST_ENTITIES_DONE = 19,
+    MSG_SUBSCRIBE_STATES = 20, MSG_BINARY_SENSOR_STATE = 21, MSG_LIGHT_STATE = 24,
+    MSG_SWITCH_STATE = 26, MSG_TEXT_SENSOR_STATE = 27,
+    MSG_LIGHT_COMMAND = 32, MSG_SWITCH_COMMAND = 33,
+    MSG_LIST_NUMBER = 49, MSG_NUMBER_STATE = 50, MSG_NUMBER_COMMAND = 51,
+    MSG_LIST_SELECT = 52, MSG_SELECT_STATE = 53, MSG_SELECT_COMMAND = 54,
     MSG_LIST_BUTTON = 61, MSG_BUTTON_COMMAND = 62,
     MSG_LIST_MEDIA_PLAYER = 63, MSG_MEDIA_PLAYER_STATE = 64, MSG_MEDIA_PLAYER_COMMAND = 65,
     MSG_VA_SUBSCRIBE = 89, MSG_VA_REQUEST = 90, MSG_VA_RESPONSE = 91, MSG_VA_EVENT = 92,
@@ -44,6 +47,11 @@ enum {
     MSG_VA_ANNOUNCE_FINISHED = 120, MSG_VA_CONFIG_REQ = 121, MSG_VA_CONFIG_RESP = 122,
     MSG_VA_SET_CONFIG = 123,
 };
+
+#define COLOR_MODE_RGB      35
+#define NUMBER_MODE_SLIDER  2
+#define ENTITY_CAT_CONFIG   1
+#define ENTITY_CAT_DIAG     2
 
 /* VoiceAssistantFeature bits (aioesphomeapi model.py) */
 #define VA_FEATURE_VOICE_ASSISTANT    (1 << 0)
@@ -71,8 +79,20 @@ enum {
 #define TOKEN_KEY         0x65636806u   /* text sensor: Sendspin pairing token */
 #define BT_PAIRING_KEY    0x65636807u   /* button: make Echo discoverable as A2DP sink */
 #define BT_DISCOVERABLE_KEY 0x65636808u /* switch: Bluetooth discoverable on/off */
-#define UPDATE_KEY        0x65636809u   /* update: OTA firmware update entity */
-#define ROOM_STREAM_KEY   0x6563680au   /* switch: opt-in room audio monitor */
+#define UPDATE_KEY           0x65636809u /* update: OTA firmware update entity */
+#define ROOM_STREAM_KEY      0x6563680au /* switch: opt-in room audio monitor */
+#define LED_RING_KEY         0x6563680bu /* light: RGB + brightness + animations */
+#define MIC_GAIN_KEY         0x6563680cu /* number: mic gain dB */
+#define LED_BRIGHTNESS_KEY   0x6563680du /* number: hardware LP5523 brightness % */
+#define DUCK_GAIN_KEY        0x6563680eu /* number: Sendspin ducking dB */
+#define WAKE_WORD_SELECT_KEY 0x6563680fu /* select: offline DSP wake word */
+#define LED_IDLE_SELECT_KEY  0x65636810u /* select: idle LED animation */
+#define NIGHT_MODE_KEY       0x65636811u /* switch: Night Mode (all ring LEDs off) */
+#define EVEN_VOLUME_KEY      0x65636812u /* switch: even volume curve */
+#define WAKE_SOUND_KEY       0x65636813u /* switch: local wake/done chimes */
+#define TEST_CHIME_KEY       0x65636814u /* button: play test chime */
+#define RESTART_SAT_KEY      0x65636815u /* button: restart echo-satellite */
+#define REBOOT_ECHO_KEY      0x65636816u /* button: reboot Echo */
 
 #define MAX_CONN 4
 #define RX_MAX (64 * 1024)
@@ -279,9 +299,140 @@ static void send_entities(struct conn *c)
     pb_fixed32(&scratch, 2, UPDATE_KEY);
     pb_str(&scratch, 3, "Firmware");
     pb_str(&scratch, 5, "mdi:package-up");
-    pb_uint(&scratch, 7, 1);            /* ENTITY_CATEGORY_CONFIG */
+    pb_uint(&scratch, 7, ENTITY_CAT_CONFIG);
     pb_str(&scratch, 8, "firmware");
     conn_send(c, MSG_LIST_UPDATE, &scratch);
+
+    /* LED Ring RGB + Brightness + Effects Light */
+    static const char *const led_effects[] = {
+        "None", "active_start", "alexa_thinking", "dialog-talk", "ready_timer",
+        "zzz_rainbow", "zzz_fireflies", "zzz_overlappers", "do_not_disturb",
+        "notice", "mics-off_on", "error",
+    };
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "led_ring");
+    pb_fixed32(&scratch, 2, LED_RING_KEY);
+    pb_str(&scratch, 3, "LED Ring");
+    for (size_t i = 0; i < sizeof(led_effects) / sizeof(led_effects[0]); i++)
+        pb_str(&scratch, 11, led_effects[i]);
+    pb_uint(&scratch, 12, COLOR_MODE_RGB);
+    pb_str(&scratch, 14, "mdi:led-strip-variant");
+    conn_send(c, MSG_LIST_LIGHT, &scratch);
+
+    /* Config switches */
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "night_mode");
+    pb_fixed32(&scratch, 2, NIGHT_MODE_KEY);
+    pb_str(&scratch, 3, "Night mode (LEDs off)");
+    pb_str(&scratch, 5, "mdi:weather-night");
+    pb_uint(&scratch, 8, ENTITY_CAT_CONFIG);
+    conn_send(c, MSG_LIST_SWITCH, &scratch);
+
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "even_volume");
+    pb_fixed32(&scratch, 2, EVEN_VOLUME_KEY);
+    pb_str(&scratch, 3, "Even volume");
+    pb_str(&scratch, 5, "mdi:volume-equal");
+    pb_uint(&scratch, 8, ENTITY_CAT_CONFIG);
+    conn_send(c, MSG_LIST_SWITCH, &scratch);
+
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "wake_sound");
+    pb_fixed32(&scratch, 2, WAKE_SOUND_KEY);
+    pb_str(&scratch, 3, "Wake chime");
+    pb_str(&scratch, 5, "mdi:bell-ring-outline");
+    pb_uint(&scratch, 8, ENTITY_CAT_CONFIG);
+    conn_send(c, MSG_LIST_SWITCH, &scratch);
+
+    /* Config number sliders */
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "led_brightness");
+    pb_fixed32(&scratch, 2, LED_BRIGHTNESS_KEY);
+    pb_str(&scratch, 3, "LED brightness");
+    pb_str(&scratch, 5, "mdi:brightness-6");
+    pb_float(&scratch, 6, 0.0f);
+    pb_float(&scratch, 7, 100.0f);
+    pb_float(&scratch, 8, 1.0f);
+    pb_uint(&scratch, 10, ENTITY_CAT_CONFIG);
+    pb_str(&scratch, 11, "%");
+    pb_uint(&scratch, 12, NUMBER_MODE_SLIDER);
+    conn_send(c, MSG_LIST_NUMBER, &scratch);
+
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "mic_gain");
+    pb_fixed32(&scratch, 2, MIC_GAIN_KEY);
+    pb_str(&scratch, 3, "Microphone gain");
+    pb_str(&scratch, 5, "mdi:microphone-settings");
+    pb_float(&scratch, 6, -20.0f);
+    pb_float(&scratch, 7, 48.0f);
+    pb_float(&scratch, 8, 1.0f);
+    pb_uint(&scratch, 10, ENTITY_CAT_CONFIG);
+    pb_str(&scratch, 11, "dB");
+    pb_uint(&scratch, 12, NUMBER_MODE_SLIDER);
+    conn_send(c, MSG_LIST_NUMBER, &scratch);
+
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "sendspin_ducking");
+    pb_fixed32(&scratch, 2, DUCK_GAIN_KEY);
+    pb_str(&scratch, 3, "Voice ducking");
+    pb_str(&scratch, 5, "mdi:volume-medium");
+    pb_float(&scratch, 6, 0.0f);
+    pb_float(&scratch, 7, 40.0f);
+    pb_float(&scratch, 8, 1.0f);
+    pb_uint(&scratch, 10, ENTITY_CAT_CONFIG);
+    pb_str(&scratch, 11, "dB");
+    pb_uint(&scratch, 12, NUMBER_MODE_SLIDER);
+    conn_send(c, MSG_LIST_NUMBER, &scratch);
+
+    /* Config selects */
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "wake_word_select");
+    pb_fixed32(&scratch, 2, WAKE_WORD_SELECT_KEY);
+    pb_str(&scratch, 3, "Wake word");
+    pb_str(&scratch, 5, "mdi:account-voice");
+    for (int i = 0; i < n_wake_words; i++)
+        pb_str(&scratch, 6, wake_words[i].id);
+    pb_uint(&scratch, 8, ENTITY_CAT_CONFIG);
+    conn_send(c, MSG_LIST_SELECT, &scratch);
+
+    static const char *const idle_opts[] = {
+        "off", "active_start", "do_not_disturb", "notice", "ready_timer",
+        "zzz_rainbow", "zzz_fireflies", "zzz_overlappers", "mics-off_on",
+    };
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "idle_led_pattern");
+    pb_fixed32(&scratch, 2, LED_IDLE_SELECT_KEY);
+    pb_str(&scratch, 3, "Idle LED pattern");
+    pb_str(&scratch, 5, "mdi:lightbulb-auto-outline");
+    for (size_t i = 0; i < sizeof(idle_opts) / sizeof(idle_opts[0]); i++)
+        pb_str(&scratch, 6, idle_opts[i]);
+    pb_uint(&scratch, 8, ENTITY_CAT_CONFIG);
+    conn_send(c, MSG_LIST_SELECT, &scratch);
+
+    /* Action / System buttons */
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "test_chime");
+    pb_fixed32(&scratch, 2, TEST_CHIME_KEY);
+    pb_str(&scratch, 3, "Test chime");
+    pb_str(&scratch, 5, "mdi:music-note");
+    pb_uint(&scratch, 7, ENTITY_CAT_DIAG);
+    conn_send(c, MSG_LIST_BUTTON, &scratch);
+
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "restart_satellite");
+    pb_fixed32(&scratch, 2, RESTART_SAT_KEY);
+    pb_str(&scratch, 3, "Restart satellite");
+    pb_str(&scratch, 5, "mdi:restart");
+    pb_uint(&scratch, 7, ENTITY_CAT_CONFIG);
+    conn_send(c, MSG_LIST_BUTTON, &scratch);
+
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "reboot_echo");
+    pb_fixed32(&scratch, 2, REBOOT_ECHO_KEY);
+    pb_str(&scratch, 3, "Reboot Echo");
+    pb_str(&scratch, 5, "mdi:power-cycle");
+    pb_uint(&scratch, 7, ENTITY_CAT_CONFIG);
+    conn_send(c, MSG_LIST_BUTTON, &scratch);
 
     conn_send(c, MSG_LIST_ENTITIES_DONE, NULL);
 }
@@ -369,6 +520,66 @@ void api_update_state(void)
     for (int i = 0; i < MAX_CONN; i++)
         if (conns[i].fd >= 0 && conns[i].states)
             send_update_state(&conns[i]);
+}
+
+static void send_light_state(struct conn *c)
+{
+    int on = 0, bri = 100, r = 0, g = 180, b = 255;
+    char eff[48] = "None";
+    sat_light_state(&on, &bri, &r, &g, &b, eff, sizeof(eff));
+    pb_reset(&scratch);
+    pb_fixed32(&scratch, 1, LED_RING_KEY);
+    pb_uint(&scratch, 2, on ? 1 : 0);
+    pb_float(&scratch, 3, (float)bri / 100.0f);
+    pb_float(&scratch, 4, (float)r / 255.0f);
+    pb_float(&scratch, 5, (float)g / 255.0f);
+    pb_float(&scratch, 6, (float)b / 255.0f);
+    pb_str(&scratch, 9, eff);
+    pb_float(&scratch, 10, 1.0f);
+    pb_uint(&scratch, 11, COLOR_MODE_RGB);
+    conn_send(c, MSG_LIGHT_STATE, &scratch);
+}
+
+void api_light_state(void)
+{
+    for (int i = 0; i < MAX_CONN; i++)
+        if (conns[i].fd >= 0 && conns[i].states)
+            send_light_state(&conns[i]);
+}
+
+static void send_number_state(struct conn *c, uint32_t key, float val)
+{
+    pb_reset(&scratch);
+    pb_fixed32(&scratch, 1, key);
+    pb_float(&scratch, 2, val);
+    conn_send(c, MSG_NUMBER_STATE, &scratch);
+}
+
+static void send_select_state(struct conn *c, uint32_t key, const char *val)
+{
+    pb_reset(&scratch);
+    pb_fixed32(&scratch, 1, key);
+    pb_str(&scratch, 2, val ? val : "");
+    conn_send(c, MSG_SELECT_STATE, &scratch);
+}
+
+static void send_config_states(struct conn *c)
+{
+    send_bool_state(c, MSG_SWITCH_STATE, NIGHT_MODE_KEY, sat_night_mode());
+    send_bool_state(c, MSG_SWITCH_STATE, EVEN_VOLUME_KEY, cfg.even_volume);
+    send_bool_state(c, MSG_SWITCH_STATE, WAKE_SOUND_KEY, sat_wake_sound_enabled());
+    send_number_state(c, LED_BRIGHTNESS_KEY, (float)sat_led_brightness());
+    send_number_state(c, MIC_GAIN_KEY, (float)cfg.mic_gain_db);
+    send_number_state(c, DUCK_GAIN_KEY, (float)cfg.sendspin_duck_gain_db);
+    send_select_state(c, WAKE_WORD_SELECT_KEY, sat_wake_word_id());
+    send_select_state(c, LED_IDLE_SELECT_KEY, cfg.led_idle[0] ? cfg.led_idle : "off");
+}
+
+void api_config_states(void)
+{
+    for (int i = 0; i < MAX_CONN; i++)
+        if (conns[i].fd >= 0 && conns[i].states)
+            send_config_states(&conns[i]);
 }
 
 static void send_media_state(struct conn *c)
@@ -565,12 +776,107 @@ static void on_entity_command(int type, const uint8_t *p, size_t len)
         sat_bluetooth_set_discoverable(on);
     else if (type == MSG_SWITCH_COMMAND && key == ROOM_STREAM_KEY)
         sat_room_stream_command(on);
+    else if (type == MSG_SWITCH_COMMAND && key == NIGHT_MODE_KEY)
+        sat_set_night_mode(on);
+    else if (type == MSG_SWITCH_COMMAND && key == EVEN_VOLUME_KEY)
+        sat_set_even_volume(on);
+    else if (type == MSG_SWITCH_COMMAND && key == WAKE_SOUND_KEY)
+        sat_set_wake_sound(on);
     else if (type == MSG_BUTTON_COMMAND && key == STOP_RINGING_KEY)
         sat_stop_ringing();
     else if (type == MSG_BUTTON_COMMAND && key == BT_PAIRING_KEY)
         sat_bluetooth_pairing();
+    else if (type == MSG_BUTTON_COMMAND && key == TEST_CHIME_KEY)
+        sat_test_chime();
+    else if (type == MSG_BUTTON_COMMAND && key == RESTART_SAT_KEY)
+        sat_request_restart();
+    else if (type == MSG_BUTTON_COMMAND && key == REBOOT_ECHO_KEY)
+        sat_request_reboot();
     else
         logd("api: command for unknown entity %08x", (unsigned)key);
+}
+
+static int round_f(float v)
+{
+    return v >= 0.0f ? (int)(v + 0.5f) : (int)(v - 0.5f);
+}
+
+static float u32_to_f(uint64_t raw)
+{
+    uint32_t u = (uint32_t)raw;
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static void on_light_command(const uint8_t *p, size_t len)
+{
+    struct pbr r = { p, p + len };
+    struct pbfield f;
+    uint32_t key = 0;
+    int has_state = 0, on = 0, has_bri = 0, has_rgb = 0, has_eff = 0;
+    float bri = 1.0f, rf = 0.0f, gf = 0.0f, bf = 0.0f;
+    char eff[48] = "";
+
+    while (pb_next(&r, &f) > 0) {
+        switch (f.num) {
+        case 1: key = (uint32_t)f.v; break;
+        case 2: has_state = f.v != 0; break;
+        case 3: on = f.v != 0; break;
+        case 4: has_bri = f.v != 0; break;
+        case 5: bri = u32_to_f(f.v); break;
+        case 6: has_rgb = f.v != 0; break;
+        case 7: rf = u32_to_f(f.v); break;
+        case 8: gf = u32_to_f(f.v); break;
+        case 9: bf = u32_to_f(f.v); break;
+        case 18: has_eff = f.v != 0; break;
+        case 19: pb_field_str(&f, eff, sizeof(eff)); break;
+        }
+    }
+    if (key == LED_RING_KEY)
+        sat_light_command(has_state, on, has_bri, round_f(bri * 100.0f),
+                          has_rgb, round_f(rf * 255.0f), round_f(gf * 255.0f),
+                          round_f(bf * 255.0f), has_eff, eff);
+}
+
+static void on_number_command(const uint8_t *p, size_t len)
+{
+    struct pbr r = { p, p + len };
+    struct pbfield f;
+    uint32_t key = 0;
+    float val = 0.0f;
+
+    while (pb_next(&r, &f) > 0) {
+        if (f.num == 1 && f.wire == 5)
+            key = (uint32_t)f.v;
+        else if (f.num == 2 && f.wire == 5)
+            val = u32_to_f(f.v);
+    }
+    if (key == LED_BRIGHTNESS_KEY)
+        sat_set_led_brightness(round_f(val));
+    else if (key == MIC_GAIN_KEY)
+        sat_set_mic_gain(round_f(val));
+    else if (key == DUCK_GAIN_KEY)
+        sat_set_duck_gain(round_f(val));
+}
+
+static void on_select_command(const uint8_t *p, size_t len)
+{
+    struct pbr r = { p, p + len };
+    struct pbfield f;
+    uint32_t key = 0;
+    char val[64] = "";
+
+    while (pb_next(&r, &f) > 0) {
+        if (f.num == 1 && f.wire == 5)
+            key = (uint32_t)f.v;
+        else if (f.num == 2 && f.wire == 2)
+            pb_field_str(&f, val, sizeof(val));
+    }
+    if (key == WAKE_WORD_SELECT_KEY && val[0])
+        sat_set_wake_word(val);
+    else if (key == LED_IDLE_SELECT_KEY && val[0])
+        sat_set_led_idle(val);
 }
 
 static void handle(struct conn *c, int type, const uint8_t *p, size_t len)
@@ -624,6 +930,8 @@ static void handle(struct conn *c, int type, const uint8_t *p, size_t len)
         send_update_state(c);
         send_token_state(c);
         send_bool_state(c, MSG_BINARY_SENSOR_STATE, RINGING_KEY, sat_ringing());
+        send_light_state(c);
+        send_config_states(c);
         break;
     case MSG_UPDATE_COMMAND: {
         uint32_t key = 0;
@@ -640,6 +948,15 @@ static void handle(struct conn *c, int type, const uint8_t *p, size_t len)
     }
     case MSG_MEDIA_PLAYER_COMMAND:
         on_media_command(p, len);
+        break;
+    case MSG_LIGHT_COMMAND:
+        on_light_command(p, len);
+        break;
+    case MSG_NUMBER_COMMAND:
+        on_number_command(p, len);
+        break;
+    case MSG_SELECT_COMMAND:
+        on_select_command(p, len);
         break;
     case MSG_SWITCH_COMMAND:
     case MSG_BUTTON_COMMAND:

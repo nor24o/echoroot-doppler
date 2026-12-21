@@ -20,6 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <curl/curl.h>
@@ -320,8 +322,35 @@ static int dl_progress_cb(void *user, curl_off_t dltotal, curl_off_t dlnow,
     return 0;
 }
 
+static void ensure_clock_sane(void)
+{
+    if (time(NULL) >= 1700000000L)
+        return;
+    if (access("/usr/bin/ntpdate", X_OK) != 0)
+        return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        int fd = open("/dev/null", O_RDWR);
+        if (fd >= 0) {
+            dup2(fd, 0); dup2(fd, 1); dup2(fd, 2);
+            if (fd > 2) close(fd);
+        }
+        execl("/usr/bin/ntpdate", "ntpdate", "-b", "-u", "pool.ntp.org", (char *)NULL);
+        _exit(127);
+    }
+    if (pid > 0) {
+        for (int i = 0; i < 50; i++) {
+            int status = 0;
+            if (waitpid(pid, &status, WNOHANG) == pid)
+                return;
+            usleep(100000);
+        }
+    }
+}
+
 static CURL *ota_curl_new(const char *url, long timeout_s)
 {
+    ensure_clock_sane();
     CURL *c = curl_easy_init();
     if (!c)
         return NULL;

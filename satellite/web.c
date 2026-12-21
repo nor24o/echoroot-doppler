@@ -29,8 +29,8 @@
 #include "ota.h"
 #include "alarms.h"
 
-#define WEB_CMD_QUEUE 32
-#define WEB_REQ_MAX   8192
+#define WEB_CMD_QUEUE 64
+#define WEB_REQ_MAX   16384
 
 static int srv_fd = -1;
 static int ev_pipe[2] = { -1, -1 };
@@ -542,6 +542,114 @@ static void handle_led_patterns(int fd)
     free(buf);
 }
 
+static void handle_sounds_list(int fd)
+{
+    char *buf = malloc(16384);
+    if (!buf) {
+        send_json(fd, 500, "{\"error\":\"oom\"}");
+        return;
+    }
+    size_t pos = 0;
+    pos += (size_t)snprintf(buf + pos, 16384 - pos, "{\"sounds\":[");
+    int first = 1;
+    const char *dir = "/usr/local/share/earcon/doppler/base";
+    DIR *d = opendir(dir);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            size_t n = strlen(de->d_name);
+            if (n < 5)
+                continue;
+            const char *ext = de->d_name + n - 4;
+            if (strcmp(ext, ".wav") != 0 && strcmp(ext, ".mp3") != 0)
+                continue;
+            char full[320], esc[640];
+            snprintf(full, sizeof(full), "%s/%s", dir, de->d_name);
+            web_json_escape(full, esc, sizeof(esc));
+            if (pos + strlen(esc) + 16 < 16384) {
+                pos += (size_t)snprintf(buf + pos, 16384 - pos, "%s\"%s\"", first ? "" : ",", esc);
+                first = 0;
+            }
+        }
+        closedir(d);
+    }
+    snprintf(buf + pos, 16384 - pos, "]}");
+    send_json(fd, 200, buf);
+    free(buf);
+}
+
+static void handle_config_raw_get(int fd)
+{
+    const char *path = sat_config_path();
+    char *raw = calloc(1, 12288);
+    char *esc = malloc(24576);
+    if (!raw || !esc) {
+        free(raw); free(esc);
+        send_json(fd, 500, "{\"error\":\"oom\"}");
+        return;
+    }
+    FILE *f = (path && *path) ? fopen(path, "r") : NULL;
+    if (f) {
+        size_t n = fread(raw, 1, 12287, f);
+        raw[n] = 0;
+        fclose(f);
+    }
+    web_json_escape(raw, esc, 24570);
+    size_t total = strlen(esc) + 64;
+    char *out = malloc(total);
+    if (out) {
+        snprintf(out, total, "{\"path\":\"%s\",\"content\":\"%s\"}", path ? path : "", esc);
+        send_json(fd, 200, out);
+        free(out);
+    }
+    free(raw);
+    free(esc);
+}
+
+static int handle_config_raw_save(const char *raw_content)
+{
+    const char *path = sat_config_path();
+    if (!path || !*path || !raw_content)
+        return -1;
+    size_t len = strlen(raw_content);
+    if (len > 12000)
+        return -1;
+    char tmp[192];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f)
+        return -1;
+    if (len > 0 && fwrite(raw_content, 1, len, f) != len) {
+        fclose(f);
+        unlink(tmp);
+        return -1;
+    }
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+    chmod(tmp, 0644);
+    if (rename(tmp, path) < 0) {
+        unlink(tmp);
+        return -1;
+    }
+    logi("web: saved raw config to %s (%zu bytes)", path, len);
+    return 0;
+}
+
+static int valid_sound_path(const char *p)
+{
+    if (!p || !*p)
+        return 1; /* empty = silent */
+    if (p[0] != '/' || strstr(p, "..") != NULL || strlen(p) > 155)
+        return 0;
+    for (const char *q = p; *q; q++) {
+        unsigned char c = (unsigned char)*q;
+        if (!(isalnum(c) || c == '/' || c == '.' || c == '_' || c == '-'))
+            return 0;
+    }
+    return 1;
+}
+
 /* ---- Status, Alarms, OTA, Logs JSON endpoints --------------------------- */
 
 static void handle_status(int fd)
@@ -554,7 +662,9 @@ static void handle_status(int fd)
     ota_get_status(&o);
 
     char e_name[96], e_fname[256], e_allow[512], e_tok[340], e_led[128], e_shost[256];
-    char e_sum[1024], e_rurl[1024], e_oerr[400];
+    char e_sum[1024], e_rurl[1024], e_oerr[400], e_eff[128], e_loc[48], e_time[96];
+    char e_li[128], e_lw[128], e_ll[128], e_lt[128], e_ls[128], e_le[128], e_ltm[128], e_lm[128], e_lmon[128];
+    char e_sw[340], e_sd[340], e_se[340], e_st[340], e_sm[340], e_su[340];
     web_json_escape(s.name, e_name, sizeof(e_name));
     web_json_escape(s.friendly_name, e_fname, sizeof(e_fname));
     web_json_escape(s.allow, e_allow, sizeof(e_allow));
@@ -564,13 +674,31 @@ static void handle_status(int fd)
     web_json_escape(o.summary, e_sum, sizeof(e_sum));
     web_json_escape(o.release_url, e_rurl, sizeof(e_rurl));
     web_json_escape(o.last_error, e_oerr, sizeof(e_oerr));
+    web_json_escape(s.led_ring_effect, e_eff, sizeof(e_eff));
+    web_json_escape(s.locale, e_loc, sizeof(e_loc));
+    web_json_escape(s.sys_time, e_time, sizeof(e_time));
+    web_json_escape(s.led_idle, e_li, sizeof(e_li));
+    web_json_escape(s.led_wake, e_lw, sizeof(e_lw));
+    web_json_escape(s.led_listening, e_ll, sizeof(e_ll));
+    web_json_escape(s.led_thinking, e_lt, sizeof(e_lt));
+    web_json_escape(s.led_speaking, e_ls, sizeof(e_ls));
+    web_json_escape(s.led_error, e_le, sizeof(e_le));
+    web_json_escape(s.led_timer, e_ltm, sizeof(e_ltm));
+    web_json_escape(s.led_muted, e_lm, sizeof(e_lm));
+    web_json_escape(s.led_monitor, e_lmon, sizeof(e_lmon));
+    web_json_escape(s.sound_wake, e_sw, sizeof(e_sw));
+    web_json_escape(s.sound_done, e_sd, sizeof(e_sd));
+    web_json_escape(s.sound_error, e_se, sizeof(e_se));
+    web_json_escape(s.sound_timer, e_st, sizeof(e_st));
+    web_json_escape(s.sound_mute, e_sm, sizeof(e_sm));
+    web_json_escape(s.sound_unmute, e_su, sizeof(e_su));
 
-    char *buf = malloc(8192);
+    char *buf = malloc(16384);
     if (!buf) {
         send_json(fd, 500, "{\"error\":\"oom\"}");
         return;
     }
-    snprintf(buf, 8192,
+    snprintf(buf, 16384,
              "{"
              "\"name\":\"%s\",\"friendly_name\":\"%s\",\"mac\":\"%s\","
              "\"version\":\"%s\",\"state\":\"%s\",\"wake_word\":\"%s\","
@@ -579,8 +707,22 @@ static void handle_status(int fd)
              "\"ringing\":%s,\"ha_connected\":%s,\"bt_discoverable\":%s,"
              "\"sendspin_enabled\":%s,\"sendspin_unpaired\":%s,\"sendspin_linked\":%s,"
              "\"mic_gain_db\":%d,\"even_volume\":%s,"
+             "\"noise_suppression\":%d,\"auto_gain\":%d,\"volume_multiplier\":%.2f,"
+             "\"tts_rate\":%d,\"locale\":\"%s\","
+             "\"sendspin_duck_gain_db\":%d,\"sendspin_output_latency_ms\":%d,"
+             "\"start_timeout_ms\":%d,\"listen_timeout_ms\":%d,\"think_timeout_ms\":%d,"
+             "\"conversation_timeout_s\":%d,\"ring_seconds\":%d,"
+             "\"ota_check_hours\":%d,\"tls_insecure\":%s,"
+             "\"led_brightness\":%d,\"led_night_mode\":%s,\"led_ring_on\":%s,"
+             "\"led_ring_r\":%d,\"led_ring_g\":%d,\"led_ring_b\":%d,\"led_ring_effect\":\"%s\","
+             "\"led_states\":{\"idle\":\"%s\",\"wake\":\"%s\",\"listening\":\"%s\","
+             "\"thinking\":\"%s\",\"speaking\":\"%s\",\"error\":\"%s\","
+             "\"timer\":\"%s\",\"muted\":\"%s\",\"monitor\":\"%s\"},"
+             "\"sounds\":{\"wake\":\"%s\",\"done\":\"%s\",\"error\":\"%s\","
+             "\"timer\":\"%s\",\"mute\":\"%s\",\"unmute\":\"%s\"},"
              "\"room_stream_enabled\":%s,\"room_listeners\":%d,"
              "\"airplay_running\":%s,\"snapcast_running\":%s,\"snapcast_host\":\"%s\","
+             "\"sys_time\":\"%s\",\"uptime_s\":%ld,"
              "\"ota\":{\"checked\":%s,\"checking\":%s,\"in_progress\":%s,"
              "\"progress\":%.0f,\"update_available\":%s,\"trial_active\":%s,"
              "\"current_version\":\"%s\",\"latest_version\":\"%s\","
@@ -594,8 +736,19 @@ static void handle_status(int fd)
              s.sendspin_enabled ? "true" : "false", s.sendspin_unpaired ? "true" : "false",
              s.sendspin_linked ? "true" : "false",
              s.mic_gain_db, s.even_volume ? "true" : "false",
+             s.noise_suppression, s.auto_gain, s.volume_multiplier,
+             s.tts_rate, e_loc,
+             s.sendspin_duck_gain_db, s.sendspin_output_latency_ms,
+             s.start_timeout_ms, s.listen_timeout_ms, s.think_timeout_ms,
+             s.conversation_timeout_s, s.ring_seconds,
+             s.ota_check_hours, s.tls_insecure ? "true" : "false",
+             s.led_brightness, s.led_night_mode ? "true" : "false", s.led_ring_on ? "true" : "false",
+             s.led_ring_r, s.led_ring_g, s.led_ring_b, e_eff,
+             e_li, e_lw, e_ll, e_lt, e_ls, e_le, e_ltm, e_lm, e_lmon,
+             e_sw, e_sd, e_se, e_st, e_sm, e_su,
              s.room_stream_enabled ? "true" : "false", s.room_listeners,
              s.airplay_running ? "true" : "false", s.snapcast_running ? "true" : "false", e_shost,
+             e_time, s.uptime_s,
              o.checked ? "true" : "false", o.checking ? "true" : "false",
              o.in_progress ? "true" : "false", (double)o.progress,
              o.update_available ? "true" : "false", o.trial_active ? "true" : "false",
@@ -684,16 +837,21 @@ static const char INDEX_HTML[] =
 "pre{background:#090c10;border:1px solid var(--bd);border-radius:8px;padding:10px;max-height:220px;overflow:auto;font:11.5px/1.4 ui-monospace,monospace;white-space:pre-wrap;margin:8px 0 0}"
 ".bar{height:8px;background:#21262d;border-radius:999px;overflow:hidden;margin:8px 0}.bar>div{height:100%;background:var(--ac);transition:width .3s}"
 ".wide{grid-column:1/-1}"
+"textarea{width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--bd);background:#090c10;color:var(--tx);font:12px/1.4 ui-monospace,monospace}"
+".sw{width:26px;height:26px;border-radius:50%;border:2px solid var(--bd);cursor:pointer;padding:0}"
+".sw:hover{transform:scale(1.12);border-color:#fff}"
+"details{margin-top:10px;border-top:1px solid var(--bd);padding-top:8px}summary{cursor:pointer;color:var(--ac);font-weight:600;font-size:13px}"
+".grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}"
 ".toast{position:fixed;bottom:16px;right:16px;background:#1f2937;border:1px solid var(--ac);padding:10px 14px;border-radius:10px;display:none;z-index:99}"
 "</style></head><body>"
 "<header><h1><span id='hdrName'>Echo</span> <span id='hdrVer' class='badge'>v0</span> <span id='hdrState' class='badge'>...</span></h1>"
-"<div class='row' style='margin:0'><span id='hdrHA' class='badge'>HA</span><span id='hdrTrial' class='badge warn' style='display:none'>OTA TRIAL</span>"
+"<div class='row' style='margin:0'><span id='hdrHA' class='badge'>HA</span><span id='hdrNight' class='badge warn' style='display:none'>NIGHT MODE</span><span id='hdrTrial' class='badge warn' style='display:none'>OTA TRIAL</span>"
 "<button onclick='api(\"/api/stop-ringing\")'>Stop Ringing</button><button onclick='api(\"/api/restart\")'>Restart</button><button class='danger' onclick='if(confirm(\"Reboot Echo?\"))api(\"/api/reboot\")'>Reboot</button></div></header>"
 "<main>"
 "<section class='card'><h2>Voice &amp; Audio</h2>"
 "<label>Volume: <b id='volVal'>0%</b></label>"
 "<input id='volSlider' type='range' min='0' max='100' value='40' style='width:100%' oninput='volVal.textContent=this.value+\"%\"' onchange='api(\"/api/volume\",\"value=\"+this.value)'>"
-"<div class='row'><button id='btnSpkMute' onclick='toggleSpkMute()'>Speaker Mute</button><button id='btnMicMute' onclick='toggleMicMute()'>Mic Mute</button></div>"
+"<div class='row'><button id='btnSpkMute' onclick='toggleSpkMute()'>Speaker Mute</button><button id='btnMicMute' onclick='toggleMicMute()'>Mic Mute</button><button onclick='api(\"/api/sound/preview\")'>Test Chime</button></div>"
 "<label>Wake Word (offline DSP)</label>"
 "<select id='wwSel' onchange='api(\"/api/wake-word\",\"id=\"+encodeURIComponent(this.value))'>"
 "<option value='alexa'>Alexa</option><option value='computer'>Computer</option><option value='echo'>Echo</option><option value='amazon'>Amazon</option></select>"
@@ -703,9 +861,66 @@ static const char INDEX_HTML[] =
 "<div class='row'><button class='pri' onclick='api(\"/api/bt\",\"action=pair\")'>Pair Bluetooth</button><button onclick='api(\"/api/bt\",\"action=stop\")'>Stop Discovery</button></div>"
 "</section>"
 
+"<section class='card'><h2>LED Ring Control (RGB &amp; Animations)</h2>"
+"<div class='row'><button id='btnRingOn' class='pri' onclick='toggleRing()'>Ring: OFF</button>"
+"<button id='btnNight' onclick='toggleNight()'>Night Mode: OFF</button>"
+"<button onclick='api(\"/api/led/light\",\"on=0\")'>All Off</button></div>"
+"<label>Hardware Brightness (LP5523): <b id='briVal'>100%</b></label>"
+"<input id='briSlider' type='range' min='0' max='100' value='100' style='width:100%' oninput='briVal.textContent=this.value+\"%\"' onchange='api(\"/api/led/light\",\"brightness=\"+this.value)'>"
+"<label>Solid RGB Color (Direct 12-LED Ring)</label>"
+"<div class='row'>"
+"<input id='ledColor' type='color' value='#00b4ff' style='width:46px;height:34px;border:none;background:none;cursor:pointer' onchange='setHexColor(this.value)'>"
+"<button class='sw' style='background:#00b4ff' title='Echo Cyan' onclick='setHexColor(\"#00b4ff\")'></button>"
+"<button class='sw' style='background:#ffd28a' title='Warm White' onclick='setHexColor(\"#ffd28a\")'></button>"
+"<button class='sw' style='background:#ffffff' title='Cool White' onclick='setHexColor(\"#ffffff\")'></button>"
+"<button class='sw' style='background:#ff2a2a' title='Red' onclick='setHexColor(\"#ff2a2a\")'></button>"
+"<button class='sw' style='background:#22e560' title='Green' onclick='setHexColor(\"#22e560\")'></button>"
+"<button class='sw' style='background:#a855f7' title='Purple' onclick='setHexColor(\"#a855f7\")'></button>"
+"<button class='sw' style='background:#ff7a00' title='Amber' onclick='setHexColor(\"#ff7a00\")'></button></div>"
+"<label>Ring Effect / Stock Animation (/usr/local/etc/ledd)</label>"
+"<div class='row'><select id='ledSel' style='flex:1'></select>"
+"<button class='pri' onclick='api(\"/api/led/light\",\"on=1&effect=\"+encodeURIComponent(ledSel.value))'>Set Ring</button>"
+"<button onclick='api(\"/api/led/preview\",\"pattern=\"+encodeURIComponent(ledSel.value))'>Preview</button>"
+"<button onclick='api(\"/api/led/preview\",\"pattern=\")'>Clear</button></div>"
+"<details><summary>Per-State LED Animations (Persistent)</summary>"
+"<div class='grid2'>"
+"<label>Idle<select id='ls_idle'></select></label><label>Wake<select id='ls_wake'></select></label>"
+"<label>Listening<select id='ls_listening'></select></label><label>Thinking<select id='ls_thinking'></select></label>"
+"<label>Speaking<select id='ls_speaking'></select></label><label>Error<select id='ls_error'></select></label>"
+"<label>Timer<select id='ls_timer'></select></label><label>Muted<select id='ls_muted'></select></label>"
+"<label>Room Monitor<select id='ls_monitor'></select></label></div>"
+"<div class='row'><button class='pri' onclick='saveLedStates()'>Save LED States</button></div>"
+"</details></section>"
+
+"<section class='card'><h2>Sounds &amp; Earcons</h2>"
+"<div id='soundRows'></div>"
+"<div class='row'><button class='pri' onclick='saveSounds()'>Save Sounds</button></div>"
+"</section>"
+
+"<section class='card'><h2>Audio, Voice &amp; Sendspin Tuning</h2>"
+"<label>Microphone Gain: <b id='gainVal'>20 dB</b></label>"
+"<input id='cfgGain' type='range' min='-20' max='48' value='20' style='width:100%' oninput='gainVal.textContent=this.value+\" dB\"'>"
+"<div class='grid2'>"
+"<label>Even Volume<select id='cfgEven'><option value='1'>On</option><option value='0'>Off</option></select></label>"
+"<label>TTS Sample Rate<select id='cfgTts'><option value='48000'>48000 Hz</option><option value='24000'>24000 Hz</option><option value='16000'>16000 Hz</option></select></label>"
+"<label>Noise Suppression (0-4)<input id='cfgNs' type='number' min='0' max='4'></label>"
+"<label>Auto Gain (0-31)<input id='cfgAgc' type='number' min='0' max='31'></label>"
+"<label>Volume Multiplier<input id='cfgVmul' type='number' step='0.1' min='0.1' max='4'></label>"
+"<label>Locale<input id='cfgLoc' type='text' placeholder='en-US'></label>"
+"<label>Voice Ducking (dB)<input id='cfgDuck' type='number' min='0' max='60'></label>"
+"<label>Sendspin Latency (ms)<input id='cfgLat' type='number' min='0' max='1000'></label></div>"
+"<details><summary>Timeouts &amp; Ring Duration</summary><div class='grid2'>"
+"<label>Start Timeout (ms)<input id='cfgTStart' type='number' min='1000' max='30000'></label>"
+"<label>Listen Timeout (ms)<input id='cfgTListen' type='number' min='3000' max='120000'></label>"
+"<label>Think Timeout (ms)<input id='cfgTThink' type='number' min='5000' max='180000'></label>"
+"<label>Conversation (s)<input id='cfgTConv' type='number' min='10' max='3600'></label>"
+"<label>Timer Ring (s)<input id='cfgTRing' type='number' min='5' max='3600'></label></div></details>"
+"<div class='row'><button class='pri' onclick='saveTuning()'>Save Tuning</button></div>"
+"</section>"
+
 "<section class='card'><h2>Multi-Room Audio</h2>"
 "<div class='kv'><span>Sendspin (Music Assistant)</span><span id='kvSs'>-</span></div>"
-"<div class='kv'><span>Pairing Token</span><code id='kvTok' style='font-size:11px'>-</code></div>"
+"<div class='kv'><span>Pairing Token</span><code id='kvTok' style='font-size:11px;word-break:break-all'>-</code></div>"
 "<div class='row'><button id='btnSsUnpaired' onclick='toggleSsUnpaired()'>Toggle Unpaired</button></div>"
 "<hr style='border:0;border-top:1px solid var(--bd);margin:12px 0'>"
 "<div class='kv'><span>AirPlay (shairport-sync)</span><span id='kvAir'>-</span></div>"
@@ -716,13 +931,15 @@ static const char INDEX_HTML[] =
 "<button onclick='api(\"/api/extras\",\"service=snapcast&action=stop\")'>Stop</button></div>"
 "</section>"
 
-"<section class='card'><h2>OTA Self-Updates</h2>"
+"<section class='card'><h2>OTA Self-Updates &amp; Clock</h2>"
+"<div class='kv'><span>System Clock</span><span id='kvTime'>-</span></div>"
+"<div class='kv'><span>Uptime</span><span id='kvUp'>-</span></div>"
 "<div class='kv'><span>Installed</span><b id='otaCur'>-</b></div>"
 "<div class='kv'><span>Latest Release</span><b id='otaLat'>-</b></div>"
 "<div id='otaSum' style='font-size:12px;color:var(--mut);margin:8px 0'></div>"
 "<div class='bar'><div id='otaBar' style='width:0%'></div></div>"
 "<div id='otaErr' style='font-size:12px;color:var(--err)'></div>"
-"<div class='row'><button onclick='api(\"/api/ota/check\")'>Check Now</button>"
+"<div class='row'><button onclick='api(\"/api/ntp/sync\")'>Sync NTP Clock</button><button onclick='api(\"/api/ota/check\")'>Check Now</button>"
 "<button id='btnOtaInst' class='pri' onclick='if(confirm(\"Download, verify SHA-256, and install update?\"))api(\"/api/ota/install\")'>Install Update</button></div>"
 "</section>"
 
@@ -737,13 +954,6 @@ static const char INDEX_HTML[] =
 "<div class='row'><button class='pri' onclick='addAlarm()'>Add Alarm</button><button onclick='api(\"/api/alarms/test\")'>Test Ring</button></div>"
 "</section>"
 
-"<section class='card'><h2>LED Ring Studio</h2>"
-"<label>Stock Animations (/usr/local/etc/ledd)</label>"
-"<select id='ledSel'></select>"
-"<div class='row'><button class='pri' onclick='api(\"/api/led/preview\",\"pattern=\"+encodeURIComponent(ledSel.value))'>Preview Live</button>"
-"<button onclick='api(\"/api/led/preview\",\"pattern=\")'>Restore Normal</button></div>"
-"</section>"
-
 "<section class='card'><h2>Room Audio Monitor (Opt-In)</h2>"
 "<div class='kv'><span>Status</span><span id='kvRoom'>Off</span></div>"
 "<div class='row'><button id='btnRoom' onclick='toggleRoom()'>Enable Monitor</button></div>"
@@ -752,7 +962,7 @@ static const char INDEX_HTML[] =
 "<div style='font-size:11px;color:var(--mut);margin-top:4px'>Hardware mute immediately cuts the stream.</div></div>"
 "</section>"
 
-"<section class='card'><h2>Wi-Fi &amp; Satellite Settings</h2>"
+"<section class='card'><h2>Wi-Fi, Identity &amp; Security</h2>"
 "<label>Wi-Fi Network (SSID)</label><div class='row'><input id='wifiSsid' type='text' placeholder='Your Wi-Fi' style='flex:1'><button onclick='scanWifi()'>Scan</button></div>"
 "<div id='wifiList' class='row'></div>"
 "<label>Wi-Fi Password</label><input id='wifiPsk' type='password' placeholder='8-63 chars (blank for open)'>"
@@ -760,22 +970,31 @@ static const char INDEX_HTML[] =
 "<hr style='border:0;border-top:1px solid var(--bd);margin:12px 0'>"
 "<label>Home Assistant Allowed IPs (comma-separated)</label><input id='cfgAllow' type='text'>"
 "<label>Friendly Name</label><input id='cfgFname' type='text'>"
-"<div class='row'><label style='flex:1'>Mic Gain (dB)<input id='cfgGain' type='number' min='-20' max='48'></label>"
-"<label style='flex:1'>Even Volume<select id='cfgEven'><option value='1'>On</option><option value='0'>Off</option></select></label></div>"
-"<div class='row'><button class='pri' onclick='saveCfg()'>Save Config</button></div>"
-"</section>"
+"<div class='grid2'>"
+"<label>OTA Auto-Check (hours)<input id='cfgOtaH' type='number' min='0' max='168'></label>"
+"<label>TLS Insecure<select id='cfgTls'><option value='0'>Verify TLS</option><option value='1'>Allow Self-Signed</option></select></label></div>"
+"<div class='row'><button class='pri' onclick='saveCfg()'>Save Settings</button></div>"
+"<details><summary>Raw echo-satellite.conf Editor</summary>"
+"<textarea id='rawConf' rows='10' placeholder='Click Load to inspect /etc/echo-satellite.conf'></textarea>"
+"<div class='row'><button onclick='loadRawConf()'>Load File</button><button class='pri' onclick='saveRawConf()'>Save Raw File</button></div>"
+"</details></section>"
 
 "<section class='card wide'><h2>Live Logs <button onclick='loadLogs()' style='font-size:12px'>Refresh</button></h2>"
 "<pre id='logBox'>Loading...</pre></section>"
 "</main><div id='toast' class='toast'></div>"
 "<script>"
-"let S={};const tok=new URLSearchParams(location.search).get('token')||'';"
+"let S={},PATS=[],SNDS=[];const tok=new URLSearchParams(location.search).get('token')||'';"
+"const LS_KEYS=['idle','wake','listening','thinking','speaking','error','timer','muted','monitor'];"
+"const SND_KEYS=[['wake','Wake Chime'],['done','Done Chime'],['error','Error Chime'],['timer','Timer Ring'],['mute','Mic Mute'],['unmute','Mic Unmute']];"
 "function hdrs(){const h={'Content-Type':'application/x-www-form-urlencoded'};if(tok)h['Authorization']='Bearer '+tok;return h;}"
 "function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',2600);}"
-"async function api(p,body){const r=await fetch(p,{method:body!==undefined?'POST':'POST',headers:hdrs(),body:body||''});const d=await r.json().catch(()=>({}));if(!r.ok)toast(d.error||'Error '+r.status);else if(d.message)toast(d.message);refresh();return d;}"
+"function rgbHex(r,g,b){return '#'+[r,g,b].map(x=>Math.max(0,Math.min(255,x|0)).toString(16).padStart(2,'0')).join('');}"
+"async function api(p,body){const r=await fetch(p,{method:'POST',headers:hdrs(),body:body||''});const d=await r.json().catch(()=>({}));if(!r.ok)toast(d.error||'Error '+r.status);else if(d.message)toast(d.message);refresh();return d;}"
+"function setIfIdle(el,v){if(el&&document.activeElement!==el)el.value=v;}"
 "async function refresh(){try{const r=await fetch('/api/status',{headers:hdrs()});if(!r.ok)return;S=await r.json();"
 "hdrName.textContent=S.friendly_name||S.name;hdrVer.textContent='v'+S.version;hdrState.textContent=S.state;"
 "hdrHA.textContent=S.ha_connected?'HA Connected':'HA Disconnected';hdrHA.className='badge '+(S.ha_connected?'ok':'warn');"
+"hdrNight.style.display=S.led_night_mode?'inline-block':'none';"
 "hdrTrial.style.display=S.ota.trial_active?'inline-block':'none';"
 "volSlider.value=S.volume;volVal.textContent=S.volume+'%';"
 "btnSpkMute.textContent=S.speaker_muted?'Unmute Speaker':'Mute Speaker';"
@@ -783,12 +1002,19 @@ static const char INDEX_HTML[] =
 "btnMicMute.className=S.mic_muted?'danger':'';"
 "wwSel.value=S.wake_word;kvMac.textContent=S.mac;kvLed.textContent=S.led_current||'-';"
 "kvBt.textContent=S.bt_discoverable?'Discoverable':'Idle';"
+"btnRingOn.textContent='Ring: '+(S.led_ring_on?'ON':'OFF');btnRingOn.className=S.led_ring_on?'pri':'';"
+"btnNight.textContent='Night Mode: '+(S.led_night_mode?'ON':'OFF');btnNight.className=S.led_night_mode?'danger':'';"
+"if(document.activeElement!==briSlider){briSlider.value=S.led_brightness;briVal.textContent=S.led_brightness+'%';}"
+"if(document.activeElement!==ledColor)ledColor.value=rgbHex(S.led_ring_r,S.led_ring_g,S.led_ring_b);"
+"if(S.led_states)LS_KEYS.forEach(k=>setIfIdle(document.getElementById('ls_'+k),S.led_states[k]||'off'));"
+"if(S.sounds)SND_KEYS.forEach(([k])=>setIfIdle(document.getElementById('snd_'+k),S.sounds[k]||''));"
 "kvSs.textContent=!S.sendspin_enabled?'Disabled':(S.sendspin_linked?'Linked':'Waiting');"
 "kvTok.textContent=S.sendspin_token||'-';"
 "btnSsUnpaired.textContent='Unpaired Servers: '+(S.sendspin_unpaired?'ON':'OFF');"
 "kvAir.textContent=S.airplay_running?'Running':'Stopped';"
 "kvSnap.textContent=S.snapcast_running?'Running':'Stopped';"
-"if(document.activeElement!==snapHost&&S.snapcast_host)snapHost.value=S.snapcast_host;"
+"setIfIdle(snapHost,S.snapcast_host||'');"
+"kvTime.textContent=S.sys_time||'-';const u=S.uptime_s||0;kvUp.textContent=Math.floor(u/3600)+'h '+Math.floor((u%3600)/60)+'m '+(u%60)+'s';"
 "otaCur.textContent='v'+S.ota.current_version;otaLat.textContent=S.ota.checked?'v'+S.ota.latest_version:'Not checked';"
 "otaSum.textContent=S.ota.summary||'';otaErr.textContent=S.ota.last_error||'';"
 "otaBar.style.width=(S.ota.in_progress?S.ota.progress:0)+'%';"
@@ -798,15 +1024,30 @@ static const char INDEX_HTML[] =
 "const showAudio=S.room_stream_enabled&&!S.mic_muted;roomPlayerWrap.style.display=showAudio?'block':'none';"
 "if(showAudio&&!roomAudio.src){roomAudio.src='/api/audio/stream.wav'+(tok?'?token='+encodeURIComponent(tok):'');}"
 "if(!showAudio&&roomAudio.src){roomAudio.pause();roomAudio.removeAttribute('src');roomAudio.load();}"
-"if(document.activeElement!==cfgAllow)cfgAllow.value=S.allow||'';"
-"if(document.activeElement!==cfgFname)cfgFname.value=S.friendly_name||'';"
-"if(document.activeElement!==cfgGain)cfgGain.value=S.mic_gain_db;"
-"if(document.activeElement!==cfgEven)cfgEven.value=S.even_volume?'1':'0';"
+"setIfIdle(cfgAllow,S.allow||'');setIfIdle(cfgFname,S.friendly_name||'');"
+"if(document.activeElement!==cfgGain){cfgGain.value=S.mic_gain_db;gainVal.textContent=S.mic_gain_db+' dB';}"
+"setIfIdle(cfgEven,S.even_volume?'1':'0');setIfIdle(cfgTts,String(S.tts_rate||48000));"
+"setIfIdle(cfgNs,S.noise_suppression);setIfIdle(cfgAgc,S.auto_gain);"
+"setIfIdle(cfgVmul,S.volume_multiplier);setIfIdle(cfgLoc,S.locale||'en-US');"
+"setIfIdle(cfgDuck,S.sendspin_duck_gain_db);setIfIdle(cfgLat,S.sendspin_output_latency_ms);"
+"setIfIdle(cfgTStart,S.start_timeout_ms);setIfIdle(cfgTListen,S.listen_timeout_ms);"
+"setIfIdle(cfgTThink,S.think_timeout_ms);setIfIdle(cfgTConv,S.conversation_timeout_s);"
+"setIfIdle(cfgTRing,S.ring_seconds);setIfIdle(cfgOtaH,S.ota_check_hours);"
+"setIfIdle(cfgTls,S.tls_insecure?'1':'0');"
 "}catch(e){}}"
 "function toggleSpkMute(){api('/api/speaker-mute','value='+(S.speaker_muted?0:1));}"
 "function toggleMicMute(){api('/api/mic-mute','value='+(S.mic_muted?0:1));}"
 "function toggleSsUnpaired(){api('/api/sendspin','unpaired='+(S.sendspin_unpaired?0:1));}"
 "function toggleRoom(){api('/api/room-stream','enabled='+(S.room_stream_enabled?0:1));}"
+"function toggleRing(){api('/api/led/light','on='+(S.led_ring_on?0:1));}"
+"function toggleNight(){api('/api/led/light','night_mode='+(S.led_night_mode?0:1));}"
+"function setHexColor(hex){ledColor.value=hex;const r=parseInt(hex.slice(1,3),16),g=parseInt(hex.slice(3,5),16),b=parseInt(hex.slice(5,7),16);api('/api/led/light',`on=1&r=${r}&g=${g}&b=${b}&effect=None`);}"
+"async function saveLedStates(){const q=LS_KEYS.map(k=>`led_${k}=${encodeURIComponent(document.getElementById('ls_'+k).value)}`).join('&');await api('/api/config',q);}"
+"async function saveSounds(){const q=SND_KEYS.map(([k])=>`sound_${k}=${encodeURIComponent(document.getElementById('snd_'+k).value)}`).join('&');await api('/api/config',q);}"
+"async function saveTuning(){const q=`mic_gain_db=${cfgGain.value}&even_volume=${cfgEven.value}&tts_rate=${cfgTts.value}&noise_suppression=${cfgNs.value}&auto_gain=${cfgAgc.value}&volume_multiplier=${cfgVmul.value}&locale=${encodeURIComponent(cfgLoc.value)}&sendspin_duck_gain_db=${cfgDuck.value}&sendspin_output_latency_ms=${cfgLat.value}&start_timeout_ms=${cfgTStart.value}&listen_timeout_ms=${cfgTListen.value}&think_timeout_ms=${cfgTThink.value}&conversation_timeout_s=${cfgTConv.value}&ring_seconds=${cfgTRing.value}`;await api('/api/config',q);}"
+"async function saveCfg(){await api('/api/config',`allow=${encodeURIComponent(cfgAllow.value)}&friendly_name=${encodeURIComponent(cfgFname.value)}&ota_check_hours=${encodeURIComponent(cfgOtaH.value)}&tls_insecure=${encodeURIComponent(cfgTls.value)}`);}"
+"async function loadRawConf(){const r=await fetch('/api/config/raw',{headers:hdrs()});if(!r.ok)return;const d=await r.json();rawConf.value=d.content||'';toast('Loaded '+(d.path||'config'));}"
+"async function saveRawConf(){if(!confirm('Overwrite config file? Restart satellite afterwards to reload all keys.'))return;await api('/api/config/raw','content='+encodeURIComponent(rawConf.value));}"
 "async function loadAlarms(){const r=await fetch('/api/alarms',{headers:hdrs()});if(!r.ok)return;const d=await r.json();const ds=['Su','Mo','Tu','We','Th','Fr','Sa'];"
 "alarmList.innerHTML=(d.alarms||[]).map(a=>{const dd=a.days?ds.filter((_,i)=>a.days&(1<<i)).join(','):'Once';"
 "const hh=String(a.hour).padStart(2,'0'),mm=String(a.minute).padStart(2,'0');"
@@ -815,14 +1056,18 @@ static const char INDEX_HTML[] =
 "<button class='danger' onclick='api(\"/api/alarms/delete\",\"id=${a.id}\").then(loadAlarms)'>X</button></span></div>`;}).join('')||'<div style=\"color:var(--mut);font-size:12px\">No local alarms</div>';}"
 "async function addAlarm(){const [h,m]=(alTime.value||'07:00').split(':');let days=0;alDays.querySelectorAll('input:checked').forEach(c=>days|=+c.value);"
 "await api('/api/alarms/add',`hour=${+h}&minute=${+m}&days=${days}&label=${encodeURIComponent(alLbl.value)}`);alLbl.value='';loadAlarms();}"
-"async function loadLeds(){const r=await fetch('/api/led/patterns',{headers:hdrs()});if(!r.ok)return;const d=await r.json();"
-"ledSel.innerHTML=(d.patterns||[]).map(p=>`<option value='${p}'>${p}</option>`).join('');}"
+"async function loadLeds(){const r=await fetch('/api/led/patterns',{headers:hdrs()});if(!r.ok)return;const d=await r.json();PATS=(d.patterns||[]).sort();"
+"const opts=PATS.map(p=>`<option value='${p}'>${p}</option>`).join('');"
+"ledSel.innerHTML=\"<option value='None'>None (Solid RGB)</option>\"+opts;"
+"LS_KEYS.forEach(k=>{const el=document.getElementById('ls_'+k);if(el)el.innerHTML=\"<option value='off'>off</option>\"+opts;});}"
+"async function loadSounds(){const r=await fetch('/api/sounds',{headers:hdrs()});if(!r.ok)return;const d=await r.json();SNDS=(d.sounds||[]).sort();"
+"const opts=\"<option value=''>(Silent)</option>\"+SNDS.map(p=>`<option value='${p}'>${p.split('/').pop()}</option>`).join('');"
+"soundRows.innerHTML=SND_KEYS.map(([k,lbl])=>`<label>${lbl}</label><div class='row' style='margin-top:2px'><select id='snd_${k}' style='flex:1'>${opts}</select><button onclick='api(\"/api/sound/preview\",\"path=\"+encodeURIComponent(document.getElementById(\"snd_${k}\").value))'>&#9654;</button></div>`).join('');}"
 "async function scanWifi(){wifiList.innerHTML='<span style=\"color:var(--mut)\">Scanning...</span>';const r=await fetch('/api/wifi/scan',{headers:hdrs()});const d=await r.json();"
 "wifiList.innerHTML=(d.networks||[]).map(n=>`<button onclick='wifiSsid.value=${JSON.stringify(n)}'>${n}</button>`).join('')||'<span style=\"color:var(--mut)\">None found</span>';}"
 "async function saveWifi(){await api('/api/wifi/save',`ssid=${encodeURIComponent(wifiSsid.value)}&psk=${encodeURIComponent(wifiPsk.value)}`);wifiPsk.value='';}"
-"async function saveCfg(){await api('/api/config',`allow=${encodeURIComponent(cfgAllow.value)}&friendly_name=${encodeURIComponent(cfgFname.value)}&mic_gain_db=${encodeURIComponent(cfgGain.value)}&even_volume=${encodeURIComponent(cfgEven.value)}`);}"
 "async function loadLogs(){const r=await fetch('/api/logs',{headers:hdrs()});if(!r.ok)return;const d=await r.json();logBox.textContent=d.logs||'(no logs)';logBox.scrollTop=logBox.scrollHeight;}"
-"loadLeds();loadAlarms();loadLogs();refresh();setInterval(refresh,3000);"
+"Promise.all([loadLeds(),loadSounds()]).then(()=>{loadAlarms();loadLogs();refresh();setInterval(refresh,3000);});"
 "</script></body></html>";
 
 /* ---- HTTP request dispatch ---------------------------------------------- */
@@ -863,7 +1108,7 @@ static void handle_client(int fd)
             if (cl && cl < hdr_end)
                 clen = (size_t)strtoul(cl + 15, NULL, 10);
             size_t body_have = (size_t)(buf + got - (hdr_end + 4));
-            if (body_have >= clen || clen > 4096)
+            if (body_have >= clen || clen > 12288)
                 break;
         }
     }
@@ -951,6 +1196,10 @@ static void handle_client(int fd)
         handle_alarms_get(fd);
     } else if (!strcmp(method, "GET") && !strcmp(target, "/api/led/patterns")) {
         handle_led_patterns(fd);
+    } else if (!strcmp(method, "GET") && !strcmp(target, "/api/sounds")) {
+        handle_sounds_list(fd);
+    } else if (!strcmp(method, "GET") && !strcmp(target, "/api/config/raw")) {
+        handle_config_raw_get(fd);
     } else if (!strcmp(method, "GET") && !strcmp(target, "/api/logs")) {
         handle_logs(fd);
     } else if (!strcmp(method, "GET") && !strcmp(target, "/api/wifi/scan")) {
@@ -1014,6 +1263,79 @@ static void handle_client(int fd)
             post_cmd(&wc);
             send_json(fd, 200, "{\"ok\":true,\"message\":\"LED pattern updated\"}");
         }
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/led/light")) {
+        int handled = 0;
+        if (web_form_get(body, "night_mode", v1, sizeof(v1)) == 0 && v1[0]) {
+            memset(&wc, 0, sizeof(wc));
+            wc.type = WCMD_SET_NIGHT_MODE;
+            wc.ival = atoi(v1) ? 1 : 0;
+            post_cmd(&wc);
+            handled = 1;
+        }
+        memset(&wc, 0, sizeof(wc));
+        wc.type = WCMD_LED_LIGHT;
+        if (web_form_get(body, "on", v1, sizeof(v1)) == 0 && v1[0]) {
+            wc.has_state = 1;
+            wc.ival = atoi(v1) ? 1 : 0;
+            handled = 1;
+        }
+        if (web_form_get(body, "brightness", v1, sizeof(v1)) == 0 && v1[0]) {
+            wc.has_brightness = 1;
+            wc.brightness = atoi(v1);
+            handled = 1;
+        }
+        if (web_form_get(body, "r", v1, sizeof(v1)) == 0 &&
+            web_form_get(body, "g", v2, sizeof(v2)) == 0 &&
+            web_form_get(body, "b", v3, sizeof(v3)) == 0 &&
+            v1[0] && v2[0] && v3[0]) {
+            wc.has_rgb = 1;
+            wc.r = atoi(v1);
+            wc.g = atoi(v2);
+            wc.b = atoi(v3);
+            handled = 1;
+        }
+        if (web_form_get(body, "effect", v4, sizeof(v4)) == 0 && v4[0]) {
+            if (!web_valid_pattern_name(v4)) {
+                send_json(fd, 400, "{\"error\":\"invalid effect name\"}");
+                close(fd);
+                return;
+            }
+            wc.has_effect = 1;
+            strcopy(wc.sval, sizeof(wc.sval), v4);
+            handled = 1;
+        }
+        if (wc.has_state || wc.has_brightness || wc.has_rgb || wc.has_effect)
+            post_cmd(&wc);
+        if (handled)
+            send_json(fd, 200, "{\"ok\":true,\"message\":\"LED updated\"}");
+        else
+            send_json(fd, 400, "{\"error\":\"no LED parameters supplied\"}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/sound/preview")) {
+        web_form_get(body, "path", v1, sizeof(v1));
+        if (!valid_sound_path(v1)) {
+            send_json(fd, 400, "{\"error\":\"invalid sound path\"}");
+        } else {
+            wc.type = WCMD_PLAY_SOUND;
+            strcopy(wc.sval, sizeof(wc.sval), v1);
+            post_cmd(&wc);
+            send_json(fd, 200, "{\"ok\":true,\"message\":\"Playing sound\"}");
+        }
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/ntp/sync")) {
+        wc.type = WCMD_NTP_SYNC;
+        post_cmd(&wc);
+        send_json(fd, 200, "{\"ok\":true,\"message\":\"Syncing clock via NTP...\"}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/config/raw")) {
+        char *raw = calloc(1, 12288);
+        if (!raw) {
+            send_json(fd, 500, "{\"error\":\"oom\"}");
+        } else {
+            const char *eq = strstr(body, "content=");
+            if (eq && web_url_decode(eq + 8, raw, 12288) >= 0 && handle_config_raw_save(raw) == 0)
+                send_json(fd, 200, "{\"ok\":true,\"message\":\"Config file saved (restart to apply all)\"}");
+            else
+                send_json(fd, 400, "{\"error\":\"cannot save raw config\"}");
+            free(raw);
+        }
     } else if (!strcmp(method, "POST") && !strcmp(target, "/api/room-stream")) {
         wc.type = WCMD_SET_ROOM_STREAM;
         wc.ival = (web_form_get(body, "enabled", v1, sizeof(v1)) == 0) ? atoi(v1) : 0;
@@ -1060,20 +1382,46 @@ static void handle_client(int fd)
             wc.type = WCMD_APPLY_CONFIG; strcopy(wc.sval, sizeof(wc.sval), "allow"); strcopy(wc.sval2, sizeof(wc.sval2), v1);
             post_cmd(&wc); any = 1;
         }
-        if (web_form_get(body, "friendly_name", v2, sizeof(v2)) == 0 && v2[0]) {
-            memset(&wc, 0, sizeof(wc));
-            wc.type = WCMD_APPLY_CONFIG; strcopy(wc.sval, sizeof(wc.sval), "friendly_name"); strcopy(wc.sval2, sizeof(wc.sval2), v2);
-            post_cmd(&wc); any = 1;
+        static const char *const simple_keys[] = {
+            "friendly_name", "mic_gain_db", "even_volume", "noise_suppression", "auto_gain",
+            "volume_multiplier", "tts_rate", "locale", "sendspin_duck_gain_db",
+            "sendspin_output_latency_ms", "start_timeout_ms", "listen_timeout_ms",
+            "think_timeout_ms", "conversation_timeout_s", "ring_seconds",
+            "ota_check_hours", "tls_insecure", "led_brightness", "led_night_mode",
+        };
+        for (size_t i = 0; i < sizeof(simple_keys) / sizeof(simple_keys[0]); i++) {
+            if (web_form_get(body, simple_keys[i], v1, sizeof(v1)) == 0 && v1[0]) {
+                memset(&wc, 0, sizeof(wc));
+                wc.type = WCMD_APPLY_CONFIG;
+                strcopy(wc.sval, sizeof(wc.sval), simple_keys[i]);
+                strcopy(wc.sval2, sizeof(wc.sval2), v1);
+                post_cmd(&wc); any = 1;
+            }
         }
-        if (web_form_get(body, "mic_gain_db", v3, sizeof(v3)) == 0 && v3[0]) {
-            memset(&wc, 0, sizeof(wc));
-            wc.type = WCMD_APPLY_CONFIG; strcopy(wc.sval, sizeof(wc.sval), "mic_gain_db"); strcopy(wc.sval2, sizeof(wc.sval2), v3);
-            post_cmd(&wc); any = 1;
+        static const char *const led_keys[] = {
+            "led_idle", "led_wake", "led_listening", "led_thinking",
+            "led_speaking", "led_error", "led_timer", "led_muted", "led_monitor",
+        };
+        for (size_t i = 0; i < sizeof(led_keys) / sizeof(led_keys[0]); i++) {
+            if (web_form_get(body, led_keys[i], v1, sizeof(v1)) == 0 && web_valid_pattern_name(v1)) {
+                memset(&wc, 0, sizeof(wc));
+                wc.type = WCMD_APPLY_CONFIG;
+                strcopy(wc.sval, sizeof(wc.sval), led_keys[i]);
+                strcopy(wc.sval2, sizeof(wc.sval2), v1);
+                post_cmd(&wc); any = 1;
+            }
         }
-        if (web_form_get(body, "even_volume", v4, sizeof(v4)) == 0 && v4[0]) {
-            memset(&wc, 0, sizeof(wc));
-            wc.type = WCMD_APPLY_CONFIG; strcopy(wc.sval, sizeof(wc.sval), "even_volume"); strcopy(wc.sval2, sizeof(wc.sval2), v4);
-            post_cmd(&wc); any = 1;
+        static const char *const sound_keys[] = {
+            "sound_wake", "sound_done", "sound_error", "sound_timer", "sound_mute", "sound_unmute",
+        };
+        for (size_t i = 0; i < sizeof(sound_keys) / sizeof(sound_keys[0]); i++) {
+            if (web_form_get(body, sound_keys[i], v1, sizeof(v1)) == 0 && valid_sound_path(v1)) {
+                memset(&wc, 0, sizeof(wc));
+                wc.type = WCMD_APPLY_CONFIG;
+                strcopy(wc.sval, sizeof(wc.sval), sound_keys[i]);
+                strcopy(wc.sval2, sizeof(wc.sval2), v1);
+                post_cmd(&wc); any = 1;
+            }
         }
         if (any)
             send_json(fd, 200, "{\"ok\":true,\"message\":\"Config saved\"}");

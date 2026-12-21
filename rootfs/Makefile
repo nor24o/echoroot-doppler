@@ -384,6 +384,7 @@ merge: extract br2echo/images/rootfs.tar
 	# tweak more things
 	@cp -a additional/install.sh out/home/root/
 	@cp -a additional/S30misto out/etc/init.d/
+	@cp -a additional/S45ntp out/etc/init.d/
 	@cp -a additional/S50pulseaudio out/etc/init.d/
 	@cp -ra additional/misto out/etc/
 	@mkdir -p out/var/local/bluez

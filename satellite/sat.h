@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAT_VERSION "0.2.0"
+#define SAT_VERSION "0.3.0"
 #define ESPHOME_VERSION "2026.11.0"   /* release line of the api.proto we follow */
 
 /* ---- util.c ----------------------------------------------------------- */
@@ -66,6 +66,11 @@ struct config {
 
     char led_idle[48], led_wake[48], led_listening[48], led_thinking[48];
     char led_speaking[48], led_error[48], led_timer[48], led_muted[48];
+    int led_brightness;          /* 0..100 hardware LP5523 current scaling */
+    int led_night_mode;          /* 1 = force all ring LEDs off (except alarms) */
+    int led_ring_on;             /* 1 = persistent user ring light (RGB or effect) */
+    int led_ring_r, led_ring_g, led_ring_b; /* 0..255 solid RGB color */
+    char led_ring_effect[48];    /* "None" for solid RGB, or stock ledd animation */
 
     char sound_wake[160], sound_done[160], sound_error[160];
     char sound_timer[160], sound_mute[160], sound_unmute[160];
@@ -186,6 +191,8 @@ void api_sendspin_state(void);   /* ... and the Sendspin unpaired switch / pairi
 void api_bluetooth_state(void);  /* ... and the Bluetooth discoverable switch */
 void api_update_state(void);     /* ... and the OTA firmware Update entity */
 void api_room_stream_state(void);/* ... and the opt-in Room monitor switch */
+void api_light_state(void);      /* ... and the RGB LED Ring light entity */
+void api_config_states(void);    /* ... and config numbers/selects/switches */
 
 /* ---- main.c: callbacks into the state machine -------------------------- */
 
@@ -217,6 +224,23 @@ void sat_sendspin_unpaired(int on);               /* Home Assistant's "Sendspin 
 void sat_update_command(int cmd);                 /* Home Assistant's "Firmware" Update entity (1=update, 2=check) */
 void sat_room_stream_command(int on);             /* Home Assistant's "Room monitor" switch */
 int  sat_room_stream_enabled(void);
+void sat_light_state(int *on, int *brightness, int *r, int *g, int *b, char *effect, size_t ecap);
+void sat_light_command(int has_state, int on, int has_brightness, int brightness,
+                       int has_rgb, int r, int g, int b, int has_effect, const char *effect);
+int  sat_night_mode(void);
+void sat_set_night_mode(int on);
+int  sat_led_brightness(void);
+void sat_set_led_brightness(int pct);
+void sat_set_mic_gain(int db);
+void sat_set_duck_gain(int db);
+void sat_set_even_volume(int on);
+int  sat_wake_sound_enabled(void);
+void sat_set_wake_sound(int on);
+void sat_set_led_idle(const char *pat);
+void sat_test_chime(void);
+void sat_request_restart(void);
+void sat_request_reboot(void);
+const char *sat_config_path(void);
 
 struct local_alarm;
 void sat_local_alarm_fired(const struct local_alarm *alarm);
