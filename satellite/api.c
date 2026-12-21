@@ -66,6 +66,7 @@ enum {
 #define MP_PLAY_MEDIA     (1 << 9)
 #define MP_VOLUME_STEP    (1 << 10)
 #define MP_STOP           (1 << 12)
+#define MP_BROWSE_MEDIA   (1 << 17)
 #define MP_MEDIA_ANNOUNCE (1 << 20)
 
 #define VA_REQUEST_USE_VAD 1
@@ -231,7 +232,7 @@ static void send_entities(struct conn *c)
     add_format(&scratch, 0);   /* default */
     add_format(&scratch, 1);   /* announcement: also selects the TTS format */
     pb_uint(&scratch, 11, MP_VOLUME_SET | MP_VOLUME_MUTE | MP_PLAY_MEDIA | MP_VOLUME_STEP |
-                              MP_STOP | MP_MEDIA_ANNOUNCE);
+                              MP_STOP | MP_BROWSE_MEDIA | MP_MEDIA_ANNOUNCE);
     conn_send(c, MSG_LIST_MEDIA_PLAYER, &scratch);
 
     /* Switch, binary sensor and button share the first three fields; the

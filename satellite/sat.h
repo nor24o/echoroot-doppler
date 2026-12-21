@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAT_VERSION "0.3.0"
+#define SAT_VERSION "0.3.1"
 #define ESPHOME_VERSION "2026.11.0"   /* release line of the api.proto we follow */
 
 /* ---- util.c ----------------------------------------------------------- */
