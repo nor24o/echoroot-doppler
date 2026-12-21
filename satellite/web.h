@@ -37,6 +37,8 @@ enum web_cmd_type {
     WCMD_WIFI_SAVED,
     WCMD_SET_BLE_PROXY,    /* ival = 0/1 */
     WCMD_SET_BLE_MODE,     /* ival = 0(passive)/1(active) */
+    WCMD_BT_PRESENCE_EN,   /* ival = 0/1 */
+    WCMD_BT_PRESENCE_SCAN, /* trigger immediate probe */
     WCMD_APPLY_CONFIG,     /* key=sval, value=sval2 */
 };
 
@@ -106,6 +108,11 @@ struct web_snapshot {
     int ble_proxy_mode;
     unsigned long ble_proxy_advs;
     char ble_proxy_mac[18];
+    int bt_presence_enabled;
+    int bt_presence_interval_s;
+    int bt_presence_away_misses;
+    int bt_presence_any;
+    char bt_presence_names[192];
 };
 
 int  web_init(void);             /* returns pollable event fd, or -1 if disabled/error */

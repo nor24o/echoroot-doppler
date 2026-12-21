@@ -11,7 +11,14 @@ This repository (`nor24o/echoroot-doppler`) builds on
 [`pzbitskiy/echoroot2026`](https://github.com/pzbitskiy/echoroot2026), and
 André Hentschel's original [`echoroot`](https://gitlab.com/AndreRH/echoroot).
 
-### Added in `echoroot-doppler` (`v0.2.0` – `v0.4.1`)
+### Added in `echoroot-doppler` (`v0.2.0` – `v0.5.0`)
+- **Classic Bluetooth 3.0 Room Presence Detection (`v0.5.0`)** — uses the Echo
+  1st Gen's `AR3002` Classic BT 3.0 radio (`hcitool con/name` + `l2ping`
+  fallback on a dedicated background thread) to track up to 4 phones, watches,
+  or laptops by BT MAC address **even when non-discoverable**, exposing native
+  Home Assistant `presence` `binary_sensor`s (`BT Presence (Any)`, per-device
+  `BT Presence 1..4`), `BT Presence Names`, `BT Presence scan` switch, and a
+  1-click nearby BT discovery & management card in the Web UI.
 - **Wi-Fi Fallback Captive Portal (`v0.4.0+`)** — if `wlan0` loses Wi-Fi for
   90 seconds (or on **5× rapid Action button press** / Web UI), the Echo opens
   an `Echo-Setup-XXXX` hotspot (`192.168.4.1`) using its built-in

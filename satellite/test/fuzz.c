@@ -68,6 +68,12 @@ int  sat_ble_enabled(void) { return 1; }
 int  sat_ble_state(void) { return 2; }
 int  sat_ble_mode(void) { return 0; }
 const char *sat_ble_mac(void) { return "02:00:00:00:00:02"; }
+void sat_set_bt_presence_enabled(int on) { calls += (unsigned long)(on != 0); api_bt_presence_states(); }
+int  bt_presence_any(void) { return 0; }
+int  bt_presence_slot_present(int slot) { (void)slot; return 0; }
+void bt_presence_slot_name(int slot, char *out, size_t cap) { snprintf(out, cap, "BT Presence %d", slot + 1); }
+void bt_presence_summary(char *out, size_t cap) { strcopy(out, cap, "None"); }
+int  bt_presence_enabled(void) { return 1; }
 const char *sat_config_path(void) { return "/tmp/fuzz.conf"; }
 void sendspin_pairing_token(char *out, size_t cap) { strcopy(out, cap, "tok"); }
 int sendspin_unpaired(int set) { (void)set; return 0; }

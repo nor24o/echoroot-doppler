@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAT_VERSION "0.4.1"
+#define SAT_VERSION "0.5.0"
 #define ESPHOME_VERSION "2026.11.0"   /* release line of the api.proto we follow */
 
 /* ---- util.c ----------------------------------------------------------- */
@@ -103,6 +103,10 @@ struct config {
     int captive_portal;          /* 1 = start Echo-Setup-XXXX AP if Wi-Fi offline */
     int captive_portal_timeout_s;/* seconds without IPv4 before starting AP (default 90) */
     int ble_proxy;               /* 1 = expose ESPHome BLE advertisement proxy on hci0 */
+    int bt_presence;             /* 1 = periodic Classic BT room presence tracker */
+    int bt_presence_interval_s;  /* probe interval in seconds (default 20) */
+    int bt_presence_away_misses; /* consecutive misses before Away (default 3) */
+    char bt_presence_file[128];  /* persisted tracked Classic BT MACs */
 };
 extern struct config cfg;
 
@@ -202,6 +206,7 @@ void api_config_states(void);    /* ... and config numbers/selects/switches */
 struct ble_adv;
 void api_ble_advertisements(const struct ble_adv *advs, int n);
 void api_ble_scanner_state(void);
+void api_bt_presence_states(void);
 
 /* ---- main.c: callbacks into the state machine -------------------------- */
 
@@ -256,6 +261,7 @@ int  sat_ble_enabled(void);
 int  sat_ble_state(void);
 int  sat_ble_mode(void);
 const char *sat_ble_mac(void);
+void sat_set_bt_presence_enabled(int on);
 const char *sat_config_path(void);
 
 struct local_alarm;

@@ -22,7 +22,7 @@ LIBS    := $(IMG)/usr/lib/libdbus-1.so.3 $(IMG)/usr/lib/libpulse-simple.so.0 \
            $(IMG)/usr/local/lib/libshmbuffer.so $(IMG)/usr/local/lib/libopus.so.0 -lpthread -lm
 
 OBJS := main.o api.o pb.o bus.o mic.o player.o volcurve.o \
-        ota.o alarms.o web.o portal.o ble_proxy.o \
+        ota.o alarms.o web.o portal.o ble_proxy.o bt_presence.o \
         sendspin/sendspin.o sendspin/ws.o sendspin/noise.o sendspin/hash.o \
         sendspin/net.o sendspin/resample.o sendspin/compat.o sendspin/audio_pulse.o \
         third_party/monocypher.o
@@ -32,7 +32,7 @@ all: echo-satellite
 echo-satellite: $(OBJS)
 	$(CC) $(LDFLAGS) -o $@ $(OBJS) $(LIBS)
 
-%.o: %.c sat.h ota.h alarms.h web.h portal.h ble_proxy.h
+%.o: %.c sat.h ota.h alarms.h web.h portal.h ble_proxy.h bt_presence.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # Diagnostic programs for the device, not part of the image.

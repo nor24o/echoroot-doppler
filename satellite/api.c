@@ -24,6 +24,7 @@
 #include "sat.h"
 #include "ota.h"
 #include "ble_proxy.h"
+#include "bt_presence.h"
 
 #define API_MAJOR 1
 #define API_MINOR 14
@@ -104,6 +105,10 @@ enum {
 #define RESTART_SAT_KEY      0x65636815u /* button: restart echo-satellite */
 #define REBOOT_ECHO_KEY      0x65636816u /* button: reboot Echo */
 #define BLE_PROXY_KEY        0x65636817u /* switch: Home Assistant BLE proxy */
+#define BT_PRESENCE_ANY_KEY  0x65636820u /* binary_sensor: any tracked Classic BT device home */
+#define BT_PRESENCE_DEV_BASE 0x65636821u /* binary_sensor: tracked Classic BT slots 0..3 */
+#define BT_PRESENCE_EN_KEY   0x65636825u /* switch: enable Classic BT presence scan */
+#define BT_PRESENCE_LIST_KEY 0x65636826u /* text_sensor: currently home BT device names */
 
 #define MAX_CONN 4
 #define RX_MAX (64 * 1024)
@@ -380,6 +385,44 @@ static void send_entities(struct conn *c)
     pb_uint(&scratch, 8, ENTITY_CAT_CONFIG);
     conn_send(c, MSG_LIST_SWITCH, &scratch);
 
+    /* Classic Bluetooth Room Presence sensors & switch (v0.5.0) */
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "bt_presence_any");
+    pb_fixed32(&scratch, 2, BT_PRESENCE_ANY_KEY);
+    pb_str(&scratch, 3, "BT Presence (Any)");
+    pb_str(&scratch, 5, "presence");
+    pb_str(&scratch, 8, "mdi:account-check");
+    conn_send(c, MSG_LIST_BINARY_SENSOR, &scratch);
+
+    for (int i = 0; i < BT_PRESENCE_MAX; i++) {
+        char oid[32], dname[64];
+        snprintf(oid, sizeof(oid), "bt_presence_%d", i + 1);
+        bt_presence_slot_name(i, dname, sizeof(dname));
+        pb_reset(&scratch);
+        pb_str(&scratch, 1, oid);
+        pb_fixed32(&scratch, 2, BT_PRESENCE_DEV_BASE + (uint32_t)i);
+        pb_str(&scratch, 3, dname);
+        pb_str(&scratch, 5, "presence");
+        pb_str(&scratch, 8, "mdi:bluetooth-connect");
+        conn_send(c, MSG_LIST_BINARY_SENSOR, &scratch);
+    }
+
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "bt_presence_names");
+    pb_fixed32(&scratch, 2, BT_PRESENCE_LIST_KEY);
+    pb_str(&scratch, 3, "BT Presence Names");
+    pb_str(&scratch, 5, "mdi:account-multiple");
+    pb_uint(&scratch, 7, ENTITY_CAT_DIAG);
+    conn_send(c, MSG_LIST_TEXT_SENSOR, &scratch);
+
+    pb_reset(&scratch);
+    pb_str(&scratch, 1, "bt_presence_scan");
+    pb_fixed32(&scratch, 2, BT_PRESENCE_EN_KEY);
+    pb_str(&scratch, 3, "BT Presence scan");
+    pb_str(&scratch, 5, "mdi:radar");
+    pb_uint(&scratch, 8, ENTITY_CAT_CONFIG);
+    conn_send(c, MSG_LIST_SWITCH, &scratch);
+
     /* Config number sliders */
     pb_reset(&scratch);
     pb_str(&scratch, 1, "led_brightness");
@@ -640,6 +683,28 @@ void api_ble_advertisements(const struct ble_adv *advs, int n)
             conn_send(&conns[i], MSG_BLE_RAW_ADV, &scratch);
 }
 
+static void send_bt_presence_states(struct conn *c)
+{
+    send_bool_state(c, MSG_BINARY_SENSOR_STATE, BT_PRESENCE_ANY_KEY, bt_presence_any());
+    for (int i = 0; i < BT_PRESENCE_MAX; i++)
+        send_bool_state(c, MSG_BINARY_SENSOR_STATE, BT_PRESENCE_DEV_BASE + (uint32_t)i,
+                        bt_presence_slot_present(i));
+    send_bool_state(c, MSG_SWITCH_STATE, BT_PRESENCE_EN_KEY, bt_presence_enabled());
+    char sum[192];
+    bt_presence_summary(sum, sizeof(sum));
+    pb_reset(&scratch);
+    pb_fixed32(&scratch, 1, BT_PRESENCE_LIST_KEY);
+    pb_str(&scratch, 2, sum);
+    conn_send(c, MSG_TEXT_SENSOR_STATE, &scratch);
+}
+
+void api_bt_presence_states(void)
+{
+    for (int i = 0; i < MAX_CONN; i++)
+        if (conns[i].fd >= 0 && conns[i].states)
+            send_bt_presence_states(&conns[i]);
+}
+
 static void send_config_states(struct conn *c)
 {
     send_bool_state(c, MSG_SWITCH_STATE, NIGHT_MODE_KEY, sat_night_mode());
@@ -862,6 +927,8 @@ static void on_entity_command(int type, const uint8_t *p, size_t len)
         sat_set_wake_sound(on);
     else if (type == MSG_SWITCH_COMMAND && key == BLE_PROXY_KEY)
         sat_ble_set_enabled(on);
+    else if (type == MSG_SWITCH_COMMAND && key == BT_PRESENCE_EN_KEY)
+        sat_set_bt_presence_enabled(on);
     else if (type == MSG_BUTTON_COMMAND && key == STOP_RINGING_KEY)
         sat_stop_ringing();
     else if (type == MSG_BUTTON_COMMAND && key == BT_PAIRING_KEY)
@@ -1012,6 +1079,7 @@ static void handle(struct conn *c, int type, const uint8_t *p, size_t len)
         send_bool_state(c, MSG_BINARY_SENSOR_STATE, RINGING_KEY, sat_ringing());
         send_light_state(c);
         send_config_states(c);
+        send_bt_presence_states(c);
         break;
     case MSG_UPDATE_COMMAND: {
         uint32_t key = 0;

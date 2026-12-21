@@ -35,6 +35,7 @@
 #include "web.h"
 #include "portal.h"
 #include "ble_proxy.h"
+#include "bt_presence.h"
 #include "sendspin/hash.h"
 
 /* ---- test stubs for main.c / mic.c / sendspin --------------------------- */
@@ -153,6 +154,7 @@ int  sat_ble_enabled(void) { return got_ble_enabled; }
 int  sat_ble_state(void) { return got_ble_sub > 0 ? BLE_SCANNER_RUNNING : BLE_SCANNER_IDLE; }
 int  sat_ble_mode(void) { return got_ble_mode; }
 const char *sat_ble_mac(void) { return "02:EC:40:00:00:9A"; }
+void sat_set_bt_presence_enabled(int on) { bt_presence_set_enabled(on); api_bt_presence_states(); }
 const char *sat_config_path(void) { return "/tmp/echo-test-dummy.conf"; }
 void sat_local_alarm_fired(const struct local_alarm *a) { (void)a; got_alarm_fired++; }
 void sat_recent_logs(char *out, size_t cap) { strcopy(out, cap, "0.001 I test-log-line\n"); }
@@ -717,6 +719,59 @@ static void test_portal_and_ble_proxy(void)
     close(fd);
 }
 
+static void test_bt_presence(void)
+{
+    printf("[7/7] Classic BT room presence (MAC validation, persistence, hysteresis, summary)...\n");
+    const char *path = "/tmp/echo-test-bt.tsv";
+    unlink(path);
+
+    char norm[18];
+    assert(bt_presence_valid_mac("aa:bb:cc:dd:ee:ff", norm, sizeof(norm)) == 1);
+    assert(strcmp(norm, "AA:BB:CC:DD:EE:FF") == 0);
+    assert(bt_presence_valid_mac("11-22-33-44-55-66", norm, sizeof(norm)) == 1);
+    assert(strcmp(norm, "11:22:33:44:55:66") == 0);
+    assert(bt_presence_valid_mac("00:00:00:00:00:00", norm, sizeof(norm)) == 0);
+    assert(bt_presence_valid_mac("not-a-mac", norm, sizeof(norm)) == 0);
+
+    cfg.bt_presence = 1;
+    cfg.bt_presence_interval_s = 20;
+    cfg.bt_presence_away_misses = 3;
+    bt_presence_init(path);
+    assert(bt_presence_any() == 0);
+
+    int s0 = bt_presence_add("aa:bb:cc:dd:ee:01", "Phone");
+    int s1 = bt_presence_add("aa:bb:cc:dd:ee:02", "Watch");
+    assert(s0 == 0 && s1 == 1);
+    /* Duplicate MAC updates label without taking a new slot */
+    assert(bt_presence_add("AA-BB-CC-DD-EE-01", "My Phone") == 0);
+
+    /* Reload from disk verifies persistence */
+    bt_presence_init(path);
+    char dname[64];
+    bt_presence_slot_name(0, dname, sizeof(dname));
+    assert(strcmp(dname, "BT Presence: My Phone") == 0);
+
+    /* Hysteresis: 1 hit -> HOME immediately; 2 misses -> still HOME; 3rd miss -> AWAY */
+    assert(bt_presence_apply_probe(0, 1, "name", 1000) == 1);
+    assert(bt_presence_any() == 1 && bt_presence_slot_present(0) == 1);
+    char sum[128];
+    bt_presence_summary(sum, sizeof(sum));
+    assert(strcmp(sum, "My Phone") == 0);
+
+    assert(bt_presence_apply_probe(0, 0, "none", 1020) == 0);
+    assert(bt_presence_slot_present(0) == 1);
+    assert(bt_presence_apply_probe(0, 0, "none", 1040) == 0);
+    assert(bt_presence_slot_present(0) == 1);
+    assert(bt_presence_apply_probe(0, 0, "none", 1060) == 1);
+    assert(bt_presence_slot_present(0) == 0 && bt_presence_any() == 0);
+    bt_presence_summary(sum, sizeof(sum));
+    assert(strcmp(sum, "None") == 0);
+
+    assert(bt_presence_delete("AA:BB:CC:DD:EE:02") == 0);
+    assert(bt_presence_delete("AA:BB:CC:DD:EE:02") == -1);
+    unlink(path);
+}
+
 int main(void)
 {
     test_ota_helpers();
@@ -725,6 +780,7 @@ int main(void)
     test_web_ui();
     test_esphome_update_and_room_entity();
     test_portal_and_ble_proxy();
+    test_bt_presence();
     printf("ALL UNIT & INTEGRATION TESTS PASSED!\n");
     return 0;
 }

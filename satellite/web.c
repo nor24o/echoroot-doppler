@@ -29,6 +29,7 @@
 #include "ota.h"
 #include "alarms.h"
 #include "portal.h"
+#include "bt_presence.h"
 
 #define WEB_CMD_QUEUE 64
 #define WEB_REQ_MAX   16384
@@ -681,8 +682,9 @@ static void handle_status(int fd)
     char e_sum[1024], e_rurl[1024], e_oerr[400], e_eff[128], e_loc[48], e_time[96];
     char e_li[128], e_lw[128], e_ll[128], e_lt[128], e_ls[128], e_le[128], e_ltm[128], e_lm[128], e_lmon[128];
     char e_sw[340], e_sd[340], e_se[340], e_st[340], e_sm[340], e_su[340];
-    char e_pssid[96];
+    char e_pssid[96], e_btp[400];
     web_json_escape(s.portal_ssid, e_pssid, sizeof(e_pssid));
+    web_json_escape(s.bt_presence_names, e_btp, sizeof(e_btp));
     web_json_escape(s.name, e_name, sizeof(e_name));
     web_json_escape(s.friendly_name, e_fname, sizeof(e_fname));
     web_json_escape(s.allow, e_allow, sizeof(e_allow));
@@ -744,6 +746,7 @@ static void handle_status(int fd)
              "\"captive_portal\":%s,\"captive_portal_timeout_s\":%d,"
              "\"portal_active\":%s,\"portal_ssid\":\"%s\","
              "\"ble_proxy\":{\"enabled\":%s,\"supported\":%s,\"state\":%d,\"mode\":%d,\"advs\":%lu,\"mac\":\"%s\"},"
+             "\"bt_presence\":{\"enabled\":%s,\"interval_s\":%d,\"away_misses\":%d,\"any\":%s,\"names\":\"%s\"},"
              "\"ota\":{\"checked\":%s,\"checking\":%s,\"in_progress\":%s,"
              "\"progress\":%.0f,\"update_available\":%s,\"trial_active\":%s,"
              "\"current_version\":\"%s\",\"latest_version\":\"%s\","
@@ -775,10 +778,50 @@ static void handle_status(int fd)
              s.ble_proxy_enabled ? "true" : "false", s.ble_proxy_supported ? "true" : "false",
              s.ble_proxy_state, s.ble_proxy_mode,
              s.ble_proxy_advs, s.ble_proxy_mac,
+             s.bt_presence_enabled ? "true" : "false", s.bt_presence_interval_s,
+             s.bt_presence_away_misses, s.bt_presence_any ? "true" : "false", e_btp,
              o.checked ? "true" : "false", o.checking ? "true" : "false",
              o.in_progress ? "true" : "false", (double)o.progress,
              o.update_available ? "true" : "false", o.trial_active ? "true" : "false",
              o.current_version, o.latest_version, e_sum, e_rurl, e_oerr);
+    send_json(fd, 200, buf);
+    free(buf);
+}
+
+static void handle_bt_presence_get(int fd)
+{
+    struct bt_device list[BT_PRESENCE_MAX];
+    int n = bt_presence_list(list, BT_PRESENCE_MAX);
+    char buf[4096];
+    size_t pos = 0;
+    pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "{\"devices\":[");
+    int first = 1;
+    for (int i = 0; i < n; i++) {
+        if (!list[i].used)
+            continue;
+        char el[128], em[48];
+        web_json_escape(list[i].label, el, sizeof(el));
+        web_json_escape(list[i].method, em, sizeof(em));
+        pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+                                "%s{\"slot\":%d,\"mac\":\"%s\",\"label\":\"%s\","
+                                "\"present\":%s,\"misses\":%d,\"last_seen\":%ld,\"method\":\"%s\"}",
+                                first ? "" : ",", i + 1, list[i].mac, el,
+                                list[i].present ? "true" : "false", list[i].misses,
+                                list[i].last_seen_epoch, em);
+        first = 0;
+    }
+    snprintf(buf + pos, sizeof(buf) - pos, "]}");
+    send_json(fd, 200, buf);
+}
+
+static void handle_bt_discover(int fd)
+{
+    char *buf = malloc(8192);
+    if (!buf) {
+        send_json(fd, 500, "{\"error\":\"oom\"}");
+        return;
+    }
+    bt_presence_discover_json(buf, 8192);
     send_json(fd, 200, buf);
     free(buf);
 }
@@ -886,7 +929,7 @@ static const char INDEX_HTML[] =
 "<div class='kv'><span>Current LED</span><span id='kvLed'>-</span></div>"
 "<div class='kv'><span>Bluetooth A2DP</span><span id='kvBt'>-</span></div>"
 "<div class='kv'><span>BLE Proxy (HA)</span><span id='kvBle'>-</span></div>"
-"<div class='row'><button id='btnBle' onclick='toggleBle()'>BLE Proxy</button><button id='btnBleMode' onclick='toggleBleMode()'>Mode: Passive</button></div>"
+"<div id='bleBtns' class='row'><button id='btnBle' onclick='toggleBle()'>BLE Proxy</button><button id='btnBleMode' onclick='toggleBleMode()'>Mode: Passive</button></div>"
 "<div class='row'><button class='pri' onclick='api(\"/api/bt\",\"action=pair\")'>Pair Bluetooth</button><button onclick='api(\"/api/bt\",\"action=stop\")'>Stop Discovery</button></div>"
 "</section>"
 
@@ -983,6 +1026,24 @@ static const char INDEX_HTML[] =
 "<div class='row'><button class='pri' onclick='addAlarm()'>Add Alarm</button><button onclick='api(\"/api/alarms/test\")'>Test Ring</button></div>"
 "</section>"
 
+"<section class='card'><h2>Bluetooth Room Presence (Classic BT)</h2>"
+"<div class='kv'><span>Anyone Home</span><b id='kvBtpAny'>-</b></div>"
+"<div class='kv'><span>Detected</span><span id='kvBtpNames'>None</span></div>"
+"<div class='row'><button id='btnBtpEn' onclick='toggleBtp()'>Scanning: ON</button>"
+"<button onclick='api(\"/api/bt/presence/scan\")'>Probe Now</button>"
+"<button onclick='scanBtNearby()'>Discover Nearby BT</button></div>"
+"<div id='btDiscList' class='row'></div>"
+"<div id='btDevList' style='margin-top:8px'></div>"
+"<div class='row'><input id='btMac' type='text' placeholder='AA:BB:CC:DD:EE:FF' style='flex:1'>"
+"<input id='btLbl' type='text' placeholder='Name (e.g. Phone)' style='flex:1'></div>"
+"<div class='row'><button class='pri' onclick='addBtDev()'>Add Tracked Device</button></div>"
+"<div class='grid2'>"
+"<label>Probe Interval (s)<input id='cfgBtpInt' type='number' min='10' max='300'></label>"
+"<label>Misses Before Away<input id='cfgBtpMiss' type='number' min='1' max='20'></label></div>"
+"<div class='row'><button onclick='saveBtpCfg()'>Save Presence Timing</button></div>"
+"<div style='font-size:11px;color:var(--mut);margin-top:6px'>Works on Echo 1st Gen Classic BT 3.0 even when phones are not discoverable (after adding their BT MAC). Reload ESPHome in HA after renaming devices.</div>"
+"</section>"
+
 "<section class='card'><h2>Room Audio Monitor (Opt-In)</h2>"
 "<div class='kv'><span>Status</span><span id='kvRoom'>Off</span></div>"
 "<div class='row'><button id='btnRoom' onclick='toggleRoom()'>Enable Monitor</button></div>"
@@ -1033,8 +1094,13 @@ static const char INDEX_HTML[] =
 "setIfIdle(cfgPortal,S.captive_portal?'1':'0');setIfIdle(cfgPortalSec,S.captive_portal_timeout_s||90);"
 "const bp=S.ble_proxy||{};const stN=['Idle','Starting','Running','Failed','Stopping','Stopped'];"
 "kvBle.textContent=bp.supported===false?'Unavailable (BT 3.0 Classic only)':(!bp.enabled?'Disabled':((stN[bp.state]||'Unknown')+' · '+(bp.advs||0)+' pkts ('+(bp.mac||'-')+')'));"
+"bleBtns.style.display=bp.supported===false?'none':'flex';"
 "btnBle.textContent='BLE Proxy: '+(bp.enabled?'ON':'OFF');btnBle.className=bp.enabled?'pri':'';"
 "btnBleMode.textContent='BLE Scan: '+(bp.mode?'Active':'Passive');"
+"const btp=S.bt_presence||{};kvBtpAny.textContent=btp.any?'HOME':'Away';kvBtpAny.style.color=btp.any?'var(--ok)':'var(--mut)';"
+"kvBtpNames.textContent=btp.names||'None';"
+"btnBtpEn.textContent='Scanning: '+(btp.enabled?'ON':'OFF');btnBtpEn.className=btp.enabled?'pri':'';"
+"setIfIdle(cfgBtpInt,btp.interval_s||20);setIfIdle(cfgBtpMiss,btp.away_misses||3);"
 "hdrTrial.style.display=S.ota.trial_active?'inline-block':'none';"
 "volSlider.value=S.volume;volVal.textContent=S.volume+'%';"
 "btnSpkMute.textContent=S.speaker_muted?'Unmute Speaker':'Mute Speaker';"
@@ -1084,6 +1150,14 @@ static const char INDEX_HTML[] =
 "function togglePortal(){api('/api/portal','action='+(S.portal_active?'stop':'start'));}"
 "function toggleBle(){const on=!(S.ble_proxy&&S.ble_proxy.enabled);api('/api/ble-proxy','enabled='+(on?1:0));}"
 "function toggleBleMode(){const m=(S.ble_proxy&&S.ble_proxy.mode)?0:1;api('/api/ble-proxy','mode='+m);}"
+"function toggleBtp(){const on=!(S.bt_presence&&S.bt_presence.enabled);api('/api/config','bt_presence='+(on?1:0));}"
+"async function saveBtpCfg(){await api('/api/config',`bt_presence_interval_s=${encodeURIComponent(cfgBtpInt.value)}&bt_presence_away_misses=${encodeURIComponent(cfgBtpMiss.value)}`);}"
+"async function loadBtPresence(){const r=await fetch('/api/bt/presence',{headers:hdrs()});if(!r.ok)return;const d=await r.json();"
+"btDevList.innerHTML=(d.devices||[]).map(x=>`<div class='kv'><span><b>${x.label}</b> <code style='font-size:11px'>${x.mac}</code></span><span><span class='badge ${x.present?'ok':''}'>${x.present?'HOME ('+x.method+')':'Away'}</span> <button class='danger' style='padding:2px 8px' onclick='delBtDev(${JSON.stringify(x.mac)})'>X</button></span></div>`).join('')||'<div style=\"color:var(--mut);font-size:12px\">No tracked BT devices yet</div>';}"
+"async function addBtDev(){await api('/api/bt/presence/add',`mac=${encodeURIComponent(btMac.value)}&label=${encodeURIComponent(btLbl.value)}`);btMac.value='';btLbl.value='';setTimeout(loadBtPresence,200);}"
+"async function delBtDev(m){await api('/api/bt/presence/delete','mac='+encodeURIComponent(m));setTimeout(loadBtPresence,200);}"
+"async function scanBtNearby(){btDiscList.innerHTML='<span style=\"color:var(--mut)\">Scanning Classic BT (~10s)... open Bluetooth settings on your phone to make it discoverable!</span>';const r=await fetch('/api/bt/scan',{headers:hdrs()});const d=await r.json();"
+"btDiscList.innerHTML=(d.devices||[]).map(x=>`<button onclick='btMac.value=${JSON.stringify(x.mac)};btLbl.value=${JSON.stringify(x.name)}'>${x.name} (${x.mac})</button>`).join('')||'<span style=\"color:var(--mut)\">No discoverable devices found</span>';}"
 "function setHexColor(hex){ledColor.value=hex;const r=parseInt(hex.slice(1,3),16),g=parseInt(hex.slice(3,5),16),b=parseInt(hex.slice(5,7),16);S.led_ring_on=true;S.led_ring_r=r;S.led_ring_g=g;S.led_ring_b=b;api('/api/led/light',`on=1&r=${r}&g=${g}&b=${b}&effect=None`);}"
 "async function saveLedStates(){const q=LS_KEYS.map(k=>`led_${k}=${encodeURIComponent(document.getElementById('ls_'+k).value)}`).join('&');await api('/api/config',q);}"
 "async function saveSounds(){const q=SND_KEYS.map(([k])=>`sound_${k}=${encodeURIComponent(document.getElementById('snd_'+k).value)}`).join('&');await api('/api/config',q);}"
@@ -1110,7 +1184,7 @@ static const char INDEX_HTML[] =
 "wifiList.innerHTML=(d.networks||[]).map(n=>`<button onclick='wifiSsid.value=${JSON.stringify(n)}'>${n}</button>`).join('')||'<span style=\"color:var(--mut)\">None found</span>';}"
 "async function saveWifi(){await api('/api/wifi/save',`ssid=${encodeURIComponent(wifiSsid.value)}&psk=${encodeURIComponent(wifiPsk.value)}`);wifiPsk.value='';}"
 "async function loadLogs(){const r=await fetch('/api/logs',{headers:hdrs()});if(!r.ok)return;const d=await r.json();logBox.textContent=d.logs||'(no logs)';logBox.scrollTop=logBox.scrollHeight;}"
-"Promise.all([loadLeds(),loadSounds()]).then(()=>{loadAlarms();loadLogs();refresh();setInterval(refresh,3000);});"
+"Promise.all([loadLeds(),loadSounds()]).then(()=>{loadAlarms();loadBtPresence();loadLogs();refresh();setInterval(()=>{refresh();loadBtPresence();},3000);});"
 "</script></body></html>";
 
 /* ---- HTTP request dispatch ---------------------------------------------- */
@@ -1260,6 +1334,10 @@ static void handle_client(int fd)
         handle_logs(fd);
     } else if (!strcmp(method, "GET") && !strcmp(target, "/api/wifi/scan")) {
         handle_wifi_scan(fd);
+    } else if (!strcmp(method, "GET") && !strcmp(target, "/api/bt/presence")) {
+        handle_bt_presence_get(fd);
+    } else if (!strcmp(method, "GET") && !strcmp(target, "/api/bt/scan")) {
+        handle_bt_discover(fd);
     } else if (!strcmp(method, "POST") && !strcmp(target, "/api/volume")) {
         if (web_form_get(body, "value", v1, sizeof(v1)) == 0) {
             wc.type = WCMD_SET_VOLUME;
@@ -1466,6 +1544,23 @@ static void handle_client(int fd)
             send_json(fd, 200, "{\"ok\":true,\"message\":\"BLE Proxy updated\"}");
         else
             send_json(fd, 400, "{\"error\":\"missing enabled or mode\"}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/bt/presence/add")) {
+        web_form_get(body, "mac", v1, sizeof(v1));
+        web_form_get(body, "label", v2, sizeof(v2));
+        if (bt_presence_add(v1, v2) >= 0)
+            send_json(fd, 200, "{\"ok\":true,\"message\":\"Tracked BT device added\"}");
+        else
+            send_json(fd, 400, "{\"error\":\"invalid BT MAC (use AA:BB:CC:DD:EE:FF) or 4 slots full\"}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/bt/presence/delete")) {
+        web_form_get(body, "mac", v1, sizeof(v1));
+        if (bt_presence_delete(v1) == 0)
+            send_json(fd, 200, "{\"ok\":true,\"message\":\"Tracked BT device removed\"}");
+        else
+            send_json(fd, 404, "{\"error\":\"device not found\"}");
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/bt/presence/scan")) {
+        wc.type = WCMD_BT_PRESENCE_SCAN;
+        post_cmd(&wc);
+        send_json(fd, 200, "{\"ok\":true,\"message\":\"Probing tracked BT devices...\"}");
     } else if (!strcmp(method, "POST") && !strcmp(target, "/api/config")) {
         int any = 0;
         if (web_form_get(body, "allow", v1, sizeof(v1)) == 0 && (!v1[0] || web_valid_host_token(v1))) {
@@ -1480,6 +1575,7 @@ static void handle_client(int fd)
             "think_timeout_ms", "conversation_timeout_s", "ring_seconds",
             "ota_check_hours", "tls_insecure", "led_brightness", "led_night_mode",
             "captive_portal", "captive_portal_timeout_s", "ble_proxy",
+            "bt_presence", "bt_presence_interval_s", "bt_presence_away_misses",
         };
         for (size_t i = 0; i < sizeof(simple_keys) / sizeof(simple_keys[0]); i++) {
             if (web_form_get(body, simple_keys[i], v1, sizeof(v1)) == 0 && v1[0]) {

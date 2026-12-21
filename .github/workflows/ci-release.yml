@@ -41,7 +41,7 @@ jobs:
             -Wall -Wextra -Wshadow -Wformat=2 -Werror \
             -fsanitize=address,undefined -fno-sanitize-recover=all \
             -I.. -o unit_test unit_test.c ../ota.c ../alarms.c ../web.c \
-            ../portal.c ../ble_proxy.c ../api.c ../pb.c ../sendspin/hash.c -lcurl -lpthread
+            ../portal.c ../ble_proxy.c ../bt_presence.c ../api.c ../pb.c ../sendspin/hash.c -lcurl -lpthread
           ./unit_test
 
       - name: Build & run ESPHome API fuzzer
@@ -58,7 +58,7 @@ jobs:
         working-directory: satellite
         run: |
           BASE_CFLAGS="-std=gnu11 -D_GNU_SOURCE -O2 -Wall -Wextra -Wshadow -Wformat=2 $(pkg-config --cflags dbus-1)"
-          for f in main.c api.c pb.c bus.c mic.c player.c volcurve.c ota.c alarms.c web.c portal.c ble_proxy.c; do
+          for f in main.c api.c pb.c bus.c mic.c player.c volcurve.c ota.c alarms.c web.c portal.c ble_proxy.c bt_presence.c; do
             echo "Strict check: $f ..."
             gcc $BASE_CFLAGS -Werror -c "$f" -o /tmp/check.o
           done
@@ -91,7 +91,7 @@ jobs:
         working-directory: satellite
         run: |
           CFLAGS="-std=gnu11 -D_GNU_SOURCE -O2 -march=armv7-a -mfloat-abi=soft -Wall -Wextra -Wshadow -Wformat=2 -Werror"
-          for f in api.c pb.c mic.c volcurve.c alarms.c web.c portal.c ble_proxy.c \
+          for f in api.c pb.c mic.c volcurve.c alarms.c web.c portal.c ble_proxy.c bt_presence.c \
                    sendspin/ws.c sendspin/noise.c sendspin/hash.c sendspin/resample.c \
                    sendspin/compat.c third_party/monocypher.c; do
             echo "ARMv7 check: $f"

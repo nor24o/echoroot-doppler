@@ -34,6 +34,7 @@
 #include "web.h"
 #include "portal.h"
 #include "ble_proxy.h"
+#include "bt_presence.h"
 #include "sendspin/net.h"
 
 #define EARCON "/usr/local/share/earcon/doppler/base/"
@@ -100,6 +101,10 @@ struct config cfg = {
     .captive_portal = 1,
     .captive_portal_timeout_s = 90,
     .ble_proxy = 1,
+    .bt_presence = 1,
+    .bt_presence_interval_s = 20,
+    .bt_presence_away_misses = 3,
+    .bt_presence_file = "/etc/echo-satellite.bt",
 };
 
 /* Amazon's wake-word models on the image; see ASRD.md. */
@@ -291,6 +296,7 @@ static const struct {
     I(web_port), S(web_token), S(wpa_conf), S(led_dir), S(led_monitor), S(alarms_file), I(room_stream),
     S(ota_manifest_url), I(ota_check_hours), S(ota_binary_path), S(ota_trial_file), I(ota_trial_commit_s),
     I(captive_portal), I(captive_portal_timeout_s), I(ble_proxy),
+    I(bt_presence), I(bt_presence_interval_s), I(bt_presence_away_misses), S(bt_presence_file),
 };
 #undef S
 #undef I
@@ -1905,6 +1911,15 @@ int sat_ble_state(void) { return ble_proxy_state(); }
 int sat_ble_mode(void) { return ble_proxy_mode(); }
 const char *sat_ble_mac(void) { return ble_proxy_mac(); }
 
+void sat_set_bt_presence_enabled(int on)
+{
+    cfg.bt_presence = on ? 1 : 0;
+    bt_presence_set_enabled(cfg.bt_presence);
+    api_bt_presence_states();
+    publish_web_snapshot();
+    config_persist_key("bt_presence", cfg.bt_presence ? "1" : "0");
+}
+
 const char *sat_config_path(void) { return config_path_active; }
 int sat_duck_active(void)
 {
@@ -2279,6 +2294,11 @@ static void publish_web_snapshot(void)
     s.ble_proxy_mode = ble_proxy_mode();
     s.ble_proxy_advs = ble_proxy_adv_count();
     strcopy(s.ble_proxy_mac, sizeof(s.ble_proxy_mac), ble_proxy_mac());
+    s.bt_presence_enabled = bt_presence_enabled();
+    s.bt_presence_interval_s = cfg.bt_presence_interval_s;
+    s.bt_presence_away_misses = cfg.bt_presence_away_misses;
+    s.bt_presence_any = bt_presence_any();
+    bt_presence_summary(s.bt_presence_names, sizeof(s.bt_presence_names));
     web_update_snapshot(&s);
 }
 
@@ -2376,6 +2396,12 @@ static void handle_web_cmd(const struct web_cmd *c)
         break;
     case WCMD_SET_BLE_MODE:
         sat_ble_set_mode(c->ival);
+        break;
+    case WCMD_BT_PRESENCE_EN:
+        sat_set_bt_presence_enabled(c->ival);
+        break;
+    case WCMD_BT_PRESENCE_SCAN:
+        bt_presence_scan_now();
         break;
     case WCMD_APPLY_CONFIG: {
         const char *k = c->sval, *val = c->sval2;
@@ -2504,6 +2530,24 @@ static void handle_web_cmd(const struct web_cmd *c)
             config_persist_key(k, nb);
         } else if (!strcmp(k, "ble_proxy")) {
             sat_ble_set_enabled(atoi(val));
+        } else if (!strcmp(k, "bt_presence")) {
+            sat_set_bt_presence_enabled(atoi(val));
+        } else if (!strcmp(k, "bt_presence_interval_s")) {
+            int iv = atoi(val);
+            if (iv < 10) iv = 10;
+            if (iv > 300) iv = 300;
+            cfg.bt_presence_interval_s = iv;
+            bt_presence_set_params(cfg.bt_presence_interval_s, cfg.bt_presence_away_misses);
+            char nb[16]; snprintf(nb, sizeof(nb), "%d", iv);
+            config_persist_key(k, nb);
+        } else if (!strcmp(k, "bt_presence_away_misses")) {
+            int mv = atoi(val);
+            if (mv < 1) mv = 1;
+            if (mv > 20) mv = 20;
+            cfg.bt_presence_away_misses = mv;
+            bt_presence_set_params(cfg.bt_presence_interval_s, cfg.bt_presence_away_misses);
+            char nb[16]; snprintf(nb, sizeof(nb), "%d", mv);
+            config_persist_key(k, nb);
         }
         break;
     }
@@ -2555,6 +2599,8 @@ int main(int argc, char **argv)
     alarms_init(cfg.alarms_file);
     portal_init();
     ble_proxy_init();
+    bt_presence_init(cfg.bt_presence_file);
+    bt_presence_start();
     logi("echo-satellite " SAT_VERSION ", wake word \"%s\"", active_ww->phrase);
 
     signal(SIGPIPE, SIG_IGN);
@@ -2745,6 +2791,10 @@ int main(int argc, char **argv)
             api_update_state();
             publish_web_snapshot();
         }
+        if (bt_presence_poll_dirty()) {
+            api_bt_presence_states();
+            publish_web_snapshot();
+        }
         if (ota_restart_wanted()) {
             logi("ota: exiting for supervised restart into upgraded binary");
             break;
@@ -2758,10 +2808,6 @@ int main(int argc, char **argv)
             portal_tick(now);
             if (portal_active() != was_portal)
                 led_update();
-            if (led_solid_active && state == ST_IDLE && !ringing && !cfg.led_night_mode &&
-                !portal_active() && !led_preview[0] && !(mic_muted && cfg.led_muted[0])) {
-                lp5523_apply_rgb(cfg.led_ring_r, cfg.led_ring_g, cfg.led_ring_b);
-            }
             publish_web_snapshot();
         }
         if (model_check_at && now >= model_check_at && state == ST_IDLE)
@@ -2773,6 +2819,7 @@ int main(int argc, char **argv)
     }
 
     /* Leave the device quiet and dark. */
+    bt_presence_stop();
     ble_proxy_stop();
     portal_stop(0);
     web_stop();
