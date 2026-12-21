@@ -133,6 +133,10 @@ jobs:
       - name: Download 306 Amazon firmware packages (148 MB)
         run: make -C rootfs -j8 download
 
+      - name: Patch internal bootloader (MISTO_INT) to bootdelay=0 for standalone eMMC boot
+        run: |
+          git -C u-boot apply ../mmc/u-boot-int-bootdelay0.patch
+
       - name: Build Ubuntu 18.04 Docker builder & run full echoroot build
         run: |
           rm -f rootfs/dl/*.ipk.done
@@ -141,6 +145,7 @@ jobs:
           fi
           docker build -t echoroot-build --build-arg UID="$(id -u)" --build-arg GID="$(id -g)" docker
           docker/build.sh make
+          strings u-boot/MISTO_INT/u-boot.bin | grep -qx 'bootdelay=0'
 
       - name: Optionally build AirPlay (shairport-sync) extra
         if: inputs.build_extras == true
@@ -180,6 +185,7 @@ jobs:
           xz -T0 -3 dist/sdcard-1bit.img
           cp satellite/echo-satellite dist/echo-satellite-armv7
           cp u-boot/MISTO_SD1BIT/u-boot.bin dist/u-boot-1bit.bin
+          cp u-boot/MISTO_INT/u-boot.bin dist/u-boot-int0.bin
           cp sdcard/images/uImage-1bit dist/uImage-1bit
           sha256sum dist/* > dist/SHA256SUMS.txt
           ls -lh dist/
