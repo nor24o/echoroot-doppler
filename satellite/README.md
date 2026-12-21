@@ -69,14 +69,28 @@ word and "finished speaking detection" settings. See [HA.md](../HA.md).
 
 | Entity | Type | What it does |
 |---|---|---|
-| Media player | media player | Volume and speaker mute, `play_media` (stop, no pause), announcements |
+| Media player | media player | Volume and speaker mute, `play_media` (stop, no pause), announcements, and `BROWSE_MEDIA` (`v0.3.1+`) for HA Media / Radio Browser |
+| LED Ring | light | Direct LP5523 24-bit RGB color, hardware brightness (`0–100%` via `led_current`), and 12 stock LED animations (`v0.3.0+`) |
 | Mute | switch | On: the microphones are off, as after a press of the mute button. Follows the button and can be switched from Home Assistant |
+| Night mode (LEDs off) | switch | Silences all LED ring output (`v0.3.0+`) |
+| Room monitor | switch | Enables/disables opt-in HTTP 16 kHz room audio stream; hard-gated off when hardware mute is active |
+| Even volume | switch | Enables smooth dB-linear volume curve (`even_volume`) (`v0.3.0+`) |
+| Wake chime | switch | Enables local wake/done earcon chimes (`v0.3.0+`) |
 | Timer ringing | binary sensor | On while a finished timer rings |
 | Stop ringing | button | Silences a ringing timer, also one that waits for a conversation to end. Does nothing else |
 | Bluetooth pairing | button | Makes Echo discoverable as an A2DP speaker (`name`, default `echo`; ~5 min) for pairing a phone or PC. Stock Bluetooth stack does the rest |
 | Bluetooth discoverable | switch | Follows btmd pairing mode; turning it off stops discovery and pairing mode early |
 | Sendspin unpaired | switch | Allows unpaired (Sentinel key) Sendspin servers; off means paired servers only |
 | Sendspin pairing token | text sensor | Diagnostic token to enter in Music Assistant when pairing |
+| LED brightness | number | Hardware LP5523 global LED current (`0–100%`) (`v0.3.0+`) |
+| Microphone gain | number | Software mic gain in dB (`mic_gain_db`) (`v0.3.0+`) |
+| Voice ducking | number | Sendspin ducking attenuation in dB during voice requests (`v0.3.0+`) |
+| Wake word | select | Selects offline DSP wake word (`Alexa`, `Computer`, `Echo`, `Amazon`) (`v0.3.0+`) |
+| Idle LED pattern | select | Selects idle LED ring pattern (`v0.3.0+`) |
+| Firmware | update | Native Home Assistant OTA update entity pulling GitHub Releases (`manifest.json`) |
+| Test chime | button | Plays a test earcon chime (`v0.3.0+`) |
+| Restart satellite | button | Restarts the `echo-satellite` daemon (`v0.3.0+`) |
+| Reboot Echo | button | Reboots the Echo device (`v0.3.0+`) |
 
 A satellite that was added before these entities existed gets them the next
 time Home Assistant connects (restart the satellite or reload the

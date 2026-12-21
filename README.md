@@ -11,19 +11,31 @@ This repository (`nor24o/echoroot-doppler`) builds on
 [`pzbitskiy/echoroot2026`](https://github.com/pzbitskiy/echoroot2026), and
 André Hentschel's original [`echoroot`](https://gitlab.com/AndreRH/echoroot).
 
-### Added in `echoroot-doppler` (`v0.2.0`)
+### Added in `echoroot-doppler` (`v0.2.0` – `v0.3.1`)
+- **Direct LP5523 Hardware LED Ring Engine (`v0.3.0`)** — hardware `0–100%`
+  global brightness via LP5523 `led_current` (persists across `ledd`
+  animations), direct 24-bit solid RGB (`all_leds`), Night Mode (all ring LEDs
+  off), per-state animation overrides, and an RGB + brightness + effects
+  `LED Ring` `light` entity in Home Assistant.
+- **Expanded Home Assistant Integration (`v0.3.0` – `v0.3.1`, 26–28 entities)**
+  — native `LED Ring` light, `Night mode`, `LED brightness`, `Microphone gain`,
+  `Voice ducking`, `Even volume`, `Wake chime`, `Wake word`, `Idle LED pattern`,
+  `Test chime`, `Restart satellite`, `Reboot Echo`, `Firmware` OTA `Update`
+  entity, and `Media player` with **`MP_BROWSE_MEDIA` (`1 << 17`)** support for
+  Home Assistant `2026.x` Media & Radio Browser.
 - **Built-in Web UI (`http://<echo>.local:8080`)** — manage Wi-Fi, Home Assistant
-  allowlist IP, wake word, volume, hardware mic mute, Sendspin pairing, local
-  alarms, LED ring studio, room audio monitor, AirPlay/Snapcast, live logs, and
-  OTA updates from any browser with zero SSH required.
-- **OTA Self-Updates + Automatic Rollback** — native Home Assistant `Firmware`
-  `Update` entity + Web UI 1-click upgrade pulling `manifest.json` from GitHub
-  Releases, verifying SHA-256 and ARM32 ELF headers, backing up `.prev`, and
-  rolling back automatically in `S60satellite` after 3 failed trial starts.
+  allowlist IP, wake word, volume, hardware mic mute, RGB ring color/brightness,
+  Night Mode, 93 stock earcon sounds with live preview, Sendspin pairing, local
+  alarms, LED ring studio (~200 animations), opt-in room audio monitor,
+  AirPlay/Snapcast, NTP clock sync, raw `/etc/echo-satellite.conf` editor, live
+  logs, and 1-click OTA updates from any browser with zero SSH required.
+- **OTA Self-Updates + NTP Sync + Automatic Rollback (`v0.2.0` – `v0.3.0`)** —
+  `/etc/init.d/S45ntp` + `ensure_clock_sane()` fix TLS verification on boot
+  (no RTC on Echo gen1), pulling `manifest.json` from GitHub Releases, verifying
+  SHA-256 and ARM32 ELF headers, backing up `.prev`, and rolling back
+  automatically in `S60satellite` after 3 failed trial starts.
 - **Standalone Local Alarms** — one-shot and recurring weekday alarms persisted
   in `/etc/echo-satellite.alarms` (work offline even if Home Assistant is down).
-- **LED Ring Studio** — browse and live-preview all ~200 stock animations in
-  `/usr/local/etc/ledd` from the Web UI.
 - **Opt-In Room Audio Monitor** — live 16 kHz WAV stream over HTTP, off by
   default, synced with a Home Assistant `Room monitor` switch and hard-gated off
   whenever the hardware mic-mute button is active.
@@ -31,10 +43,11 @@ André Hentschel's original [`echoroot`](https://gitlab.com/AndreRH/echoroot).
   cross-compile recipes and init scripts in [extras/README.md](extras/README.md)
   routing into PulseAudio `lab126-sink` so hardware echo cancellation keeps
   working over music.
-- **Reusable Conversion Kit** — annotated 18-pad debug pinout photo, 1-bit &
-  4-bit wiring guide, parametric 3D-printable OpenSCAD pogo-pin jig
-  (`kit/pogo-jig.scad`), and safety-checked one-step eMMC installer
-  ([kit/README.md](kit/README.md)).
+- **Reusable Conversion Kit & Field Guide** — annotated 18-pad debug pinout
+  photo, 1-bit & 4-bit wiring guide, parametric 3D-printable OpenSCAD pogo-pin
+  jig (`kit/pogo-jig.scad`), safety-checked one-step eMMC installer
+  ([kit/README.md](kit/README.md)), and complete post-install / HA `2026.9`
+  setup guide ([POST_INSTALL.md](POST_INSTALL.md)).
 
 ## AI disclaimer
 
@@ -109,6 +122,7 @@ Getting an Echo running, in this order:
 | [page/SETUP.md](page/SETUP.md) | Overview of the software: writing the card, login, WiFi, backup, the satellite's one setting, Bluetooth, MPD |
 | [mmc/README.md](mmc/README.md) | Booting from the card in 1-bit mode, for wiring that cannot carry fast transfers |
 | [INSTALL.md](INSTALL.md) | The whole sequence with its checks: satellite, Home Assistant, install to internal storage, a bootloader that starts without a serial cable |
+| [POST_INSTALL.md](POST_INSTALL.md) | Real-hardware post-install field guide: read-only 1-bit SD recovery, NTP/OTA TLS fix, LP5523 RGB LEDs, Home Assistant `2026.9` + Gemini + Radio Browser setup |
 
 Voice:
 
