@@ -74,7 +74,7 @@ static void filter_set_bit(int nr, void *addr)
 static int hci_send_cmd(int fd, uint16_t opcode, const uint8_t *params, uint8_t plen)
 {
     uint8_t buf[260];
-    if (fd < 0 || plen > 255)
+    if (fd < 0)
         return -1;
     buf[0] = HCI_COMMAND_PKT;
     buf[1] = (uint8_t)(opcode & 0xff);
